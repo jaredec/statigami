@@ -1,0 +1,158 @@
+"""Thresholds, phrases, and which combination is short enough to say."""
+
+from __future__ import annotations
+
+import unittest
+
+from statigami.notable import (
+    Fact,
+    ScoredCombo,
+    facts_for_line,
+    gain_worth_it,
+    phrase,
+    select_combo,
+)
+
+
+def line(**stats: int) -> dict[str, int]:
+    base = {"pts": 0, "reb": 0, "ast": 0, "stl": 0, "blk": 0, "fg3m": 0, "ftm": 0}
+    base.update(stats)
+    return base
+
+
+def scored(text: str, games: int, keys: list[str]) -> ScoredCombo:
+    facts = tuple(
+        Fact(key=key, kind="stat", threshold=1, label=key, order=index, column="pts")
+        for index, key in enumerate(keys)
+    )
+    return ScoredCombo(facts=facts, phrase=text, prior_games=games, prior_players=games)
+
+
+class FactTests(unittest.TestCase):
+    def test_highest_rung_only(self) -> None:
+        facts = facts_for_line(line(pts=81, reb=6, ast=2, stl=3, blk=1, fg3m=7))
+        self.assertEqual([fact.key for fact in facts], ["pts>=80"])
+
+    def test_round_points_do_not_use_the_raw_total(self) -> None:
+        facts = facts_for_line(line(pts=105))
+        self.assertEqual([fact.key for fact in facts], ["pts>=100"])
+
+    def test_free_throws_are_their_own_threshold(self) -> None:
+        facts = facts_for_line(line(pts=83, ftm=36, fg3m=7, reb=9, ast=3, stl=2, blk=2))
+        self.assertEqual([fact.key for fact in facts], ["pts>=80", "ftm>=36"])
+
+    def test_threes_can_say_the_actual_total_past_the_ladder(self) -> None:
+        facts = facts_for_line(line(fg3m=18))
+        self.assertEqual([fact.key for fact in facts], ["fg3m>=18"])
+
+    def test_quiet_line_has_no_facts(self) -> None:
+        self.assertEqual(facts_for_line(line(pts=22, reb=5, ast=3, stl=1, fg3m=2)), ())
+
+    def test_plain_triple_double(self) -> None:
+        facts = facts_for_line(line(pts=12, reb=11, ast=10, stl=1, blk=0, fg3m=2))
+        self.assertEqual([fact.key for fact in facts], ["td:pts+reb+ast"])
+
+    def test_quadruple_double_replaces_triple_double(self) -> None:
+        facts = facts_for_line(line(pts=10, reb=10, ast=10, stl=10, blk=3))
+        keys = [fact.key for fact in facts]
+        self.assertIn("qd:pts+reb+ast+stl", keys)
+        self.assertIn("stl>=10", keys)
+        self.assertFalse(any(key.startswith("td:") for key in keys))
+
+    def test_five_by_five_without_double_digits(self) -> None:
+        facts = facts_for_line(line(pts=9, reb=9, ast=9, stl=9, blk=9))
+        self.assertEqual(
+            [fact.key for fact in facts],
+            ["stl>=9", "blk>=9", "five-by-five"],
+        )
+
+
+class PhraseTests(unittest.TestCase):
+    def test_points_fold_into_a_triple_double(self) -> None:
+        facts = facts_for_line(line(pts=44, reb=16, ast=12, stl=1, blk=0, fg3m=9))
+        points = next(fact for fact in facts if fact.column == "pts")
+        shape = next(fact for fact in facts if fact.shape == "td")
+        self.assertEqual(
+            phrase((points, shape)),
+            "a 40-point triple-double (rebounds and assists)",
+        )
+
+    def test_two_stats(self) -> None:
+        facts = facts_for_line(line(pts=52, reb=18))
+        self.assertEqual(phrase(facts), "50 points and 15 rebounds")
+
+    def test_triple_double_label_lists_the_categories(self) -> None:
+        facts = facts_for_line(line(pts=12, reb=11, ast=10))
+        self.assertEqual(
+            facts[0].label,
+            "a triple-double (points, rebounds, and assists)",
+        )
+
+
+class SelectionTests(unittest.TestCase):
+    def test_first_in_the_database_earns_the_extra_stat(self) -> None:
+        chosen = select_combo(
+            [
+                scored("50 points", 1, ["pts>=50"]),
+                scored("50 points and 15 rebounds", 0, ["pts>=50", "reb>=15"]),
+            ],
+            max_prior=25,
+        ).chosen
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.phrase, "50 points and 15 rebounds")
+
+    def test_equal_rarity_keeps_the_shorter_line(self) -> None:
+        selection = select_combo(
+            [
+                scored("8 threes", 0, ["fg3m>=8"]),
+                scored("50 points and 8 threes", 0, ["pts>=50", "fg3m>=8"]),
+            ],
+            max_prior=25,
+        )
+        assert selection.chosen is not None
+        self.assertEqual(selection.chosen.phrase, "8 threes")
+        self.assertEqual(len(selection.dominated), 1)
+
+    def test_small_drop_does_not_add_a_stat(self) -> None:
+        selection = select_combo(
+            [
+                scored("40 points", 8, ["pts>=40"]),
+                scored("40 points and 5 steals", 6, ["pts>=40", "stl>=5"]),
+            ],
+            max_prior=25,
+        )
+        assert selection.chosen is not None
+        self.assertEqual(selection.chosen.phrase, "40 points")
+
+    def test_ordinary_lines_are_skipped(self) -> None:
+        selection = select_combo([scored("30 points", 100, ["pts>=30"])], max_prior=25)
+        self.assertIsNone(selection.chosen)
+        self.assertIn("100", selection.skipped_reason or "")
+        self.assertIn("30 points", selection.skipped_reason or "")
+
+    def test_no_notable_stats(self) -> None:
+        selection = select_combo([], max_prior=25)
+        self.assertIn("No stat", selection.skipped_reason or "")
+
+    def test_common_single_stat_does_not_block_a_rare_pair(self) -> None:
+        selection = select_combo(
+            [
+                scored("50 points", 100, ["pts>=50"]),
+                scored("50 points and 10 blocks", 4, ["pts>=50", "blk>=10"]),
+            ],
+            max_prior=25,
+        )
+        assert selection.chosen is not None
+        self.assertEqual(selection.chosen.phrase, "50 points and 10 blocks")
+
+    def test_gain_rule_boundaries(self) -> None:
+        self.assertFalse(gain_worth_it(0, 0))
+        self.assertTrue(gain_worth_it(1, 0))
+        self.assertFalse(gain_worth_it(8, 6))
+        self.assertTrue(gain_worth_it(9, 3))
+        self.assertFalse(gain_worth_it(3, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,2 @@
+# Statigami uses the Python 3.11+ standard library only.
+# There is nothing to install. Free historical files are downloaded by the loader.
