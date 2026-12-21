@@ -34,7 +34,8 @@ def flags(past: History, *rows: dict[str, object], final: bool = True):
 
 
 def find(found, words: str):
-    return next((item for item in found if words in item.claim), None)
+    # Plus signs depend on rounding, which has its own test.
+    return next((item for item in found if words.replace("+", "") in item.claim.replace("+", "")), None)
 
 
 class ScanTests(unittest.TestCase):
@@ -173,7 +174,14 @@ class ScanTests(unittest.TestCase):
     def test_a_bad_night_can_be_the_post(self) -> None:
         past = history(*(game(f"2012-01-{d:02d}", season=2012, player_id=d, player_name=f"P{d}", tov=11) for d in range(1, 4)))
         top = rank(flags(past, game("2015-01-01", tov=11)), 5)[0]
-        self.assertEqual((top.claim, top.pick), ("11+ turnovers", True))
+        self.assertEqual((top.claim, top.pick), ("11 turnovers", True))
+
+    def test_plus_sign_only_when_rounded(self) -> None:
+        past = history(game("2014-01-01", player_id=2))
+        claims = {item.claim for item in flags(past, game("2015-01-01", pts=56, reb=16, ast=15, blk=12))}
+        self.assertIn("12 blocks", claims)
+        self.assertIn("55+ points, 15+ rebounds and 15+ assists", claims)
+        self.assertIn("50 points", {i.claim for i in flags(past, game("2015-01-01", pts=50))})
 
     def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
         start = game("1946-11-01", season=1947, player_id=90)
@@ -208,9 +216,9 @@ class ScanTests(unittest.TestCase):
             raw.execute(f"INSERT INTO player_games ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
         raw.commit()
         raw.close()
-        self.assertIn("13+ blocks", run(path, start="2015-01-01", end="2015-01-02", days=1, top=5))
+        self.assertIn("13 blocks", run(path, start="2015-01-01", end="2015-01-02", days=1, top=5))
         printed = json.loads(run(path, start="2015-01-01", end="2015-01-02", days=1, top=5, as_json=True))
-        self.assertIn("13+ blocks", printed["2015-01-01"][0]["claim"])
+        self.assertIn("13 blocks", printed["2015-01-01"][0]["claim"])
         by_day = scan_range(History(read_games(path)), "2014-01-01", "2015-12-31")
         self.assertEqual(list(by_day), ["2014-01-01", "2015-01-01"])
 

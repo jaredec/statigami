@@ -19,7 +19,7 @@ class StretchTests(unittest.TestCase):
         mine = run_of(1, "Now", 2015, 4, pts=33, ast=11, reb=5)
         found = flags(history(*old, *mine), game("2015-01-05", pts=33, ast=11, reb=5, team_abbreviation="T1", player_name="Now"))
         item = find(found, "over his last 5 games")
-        self.assertEqual(item.claim, "165+ points and 55+ assists over his last 5 games")
+        self.assertEqual(item.claim, "165 points and 55 assists over his last 5 games")
         self.assertEqual((item.earlier, item.last_who), (1, "Old Star"))
         self.assertIn("1 other player", item.sentence())
 
@@ -65,7 +65,7 @@ class StretchTests(unittest.TestCase):
         before = run_of(1, "Mover", 2014, 3, team="OLD")
         mine = run_of(1, "Mover", 2015, 9, team="NEW", fg3m=5, stl=3)
         found = flags(history(*before, *mine), game("2015-01-10", team_abbreviation="NEW", fg3m=5, stl=3))
-        self.assertEqual(find(found, "with a team").claim, "30+ steals and 50+ threes in his first 10 games with a team")
+        self.assertEqual(find(found, "with a team").claim, "30 steals and 50 threes in his first 10 games with a team")
 
     def test_a_team_that_moved_is_not_a_new_team(self) -> None:
         roster = [row for p in range(1, 7) for row in run_of(p, f"P{p}", 2014, 3, team="SEA")]

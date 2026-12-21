@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -171,7 +172,8 @@ def describe(
         who, day = match
         flag.last_who, flag.last_date = who, day
         own = "they" if flag.kind in {"team", "teammates"} else "he"
-        flag.wording = f"first since {own + ' did it' if who == flag.who else who} on {long_date(day)}"
+        reach = "to reach that " if flag.kind in {"last few games", "new team"} else ""
+        flag.wording = f"first {reach}since {own + ' did it' if who == flag.who else who} on {long_date(day)}"
         if last is None:
             flag.check_first = (
                 f"that match is from before {season_label(since)}, when box scores have gaps. "
@@ -656,6 +658,11 @@ def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
     return claims
 
 
+def without_plus(text: str) -> str:
+    """'161+ points' to '161 points', for numbers that are exactly what he had."""
+    return re.sub(r"(\d)\+ ", r"\1 ", text)
+
+
 def join(words: list[str]) -> str:
     return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
 
@@ -702,7 +709,14 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
             )
             if count * GAIN > simpler or simpler < GAIN:
                 continue
-        flag(claim.kind, claim.text, inside, older, since, claim.parts, stats)
+        # A plus sign means the number was rounded down to a mark. If every
+        # number is his real one, say it plainly.
+        exact = all(
+            value == (getattr(row, name) if hasattr(row, name) else context.get(name))
+            for name, op, value in claim.conditions if op == ">="
+        )
+        text = without_plus(claim.text) if exact else claim.text
+        flag(claim.kind, text, inside, older, since, claim.parts, stats)
         # On a tie, lead with what people notice first.
         used = {name for name, _op, _value in claim.conditions}
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
@@ -811,6 +825,8 @@ def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool
         if team.score <= 75:
             add("team", f"a team held to {int(team.score)} points or fewer", (("score", "<=", team.score),), team.team_abbreviation, "team", True)
         for kind, text, conditions, who, scope, only_final in tests:
+            if kind == "team":
+                text = without_plus(text)
             if only_final and not final:
                 continue
             if kind == "team" and team.players < 7:

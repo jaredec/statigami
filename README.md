@@ -45,6 +45,7 @@ How it words a claim:
 - Somebody did it before: "first since Michael Jordan on April 13, 1989."
 - Nobody did: "first in NBA history," plus when steals, blocks, or turnovers were first tracked if the claim uses them.
 - `CHECK, THEN POST` appears when that wording leans on seasons before 1983-84, where box scores have gaps. It means the database cannot prove it. Look it up before posting.
+- A plus sign means the number was rounded down to a mark (56 points as 55+). No plus sign means it is exact.
 - On a database that starts after 1946-47 it never says NBA history.
 
 `POST THIS` marks the best one or two of the night. Everything else is `maybe`. Bad nights count the same as good ones.

@@ -336,7 +336,7 @@ def _new_team_words(wanted: dict[int, float], size: int) -> str:
 
 
 def _totals(wanted: dict[int, float]) -> str:
-    return _join([f"{int(round(value))}+ {NOUN[STAT_NAMES[column]]}" for column, value in wanted.items()])
+    return _join([f"{int(round(value))} {NOUN[STAT_NAMES[column]]}" for column, value in wanted.items()])
 
 
 def _average_words(scope: str):
