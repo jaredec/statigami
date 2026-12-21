@@ -287,7 +287,9 @@ def select_combo(
 
     Combinations above ``max_prior`` earlier games are ordinary. Among the
     rest, an extra stat is kept only when ``gain_worth_it`` says the drop in
-    the historical count earns the extra words. Ties go to the shorter phrase.
+    the historical count earns the extra words. That comparison is against the
+    shorter claim that itself survives, not against a longer phrasing that was
+    already refused. Ties go to the shorter phrase.
     """
     if max_prior < 0:
         raise ValueError("max_prior must be zero or greater")
@@ -295,13 +297,15 @@ def select_combo(
         (combo for combo in scored if combo.prior_games > max_prior),
         key=lambda combo: (combo.prior_games, combo.parts, combo.phrase),
     ))
-    eligible = [
-        combo for combo in scored if combo.prior_games <= max_prior
-    ]
+    eligible = sorted(
+        (combo for combo in scored if combo.prior_games <= max_prior),
+        key=lambda combo: (combo.parts, combo.prior_games, combo.phrase),
+    )
     kept: list[ScoredCombo] = []
     dominated: list[tuple[ScoredCombo, str]] = []
     for combo in eligible:
-        subsets = [other for other in eligible if _is_proper_subset(other, combo)]
+        # Shorter lines are decided first, so a subset here is one we would say.
+        subsets = [other for other in kept if _is_proper_subset(other, combo)]
         if subsets:
             best = min(subsets, key=lambda other: (other.prior_games, other.parts, other.phrase))
             if not gain_worth_it(best.prior_games, combo.prior_games):

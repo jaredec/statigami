@@ -146,6 +146,27 @@ class SelectionTests(unittest.TestCase):
         assert selection.chosen is not None
         self.assertEqual(selection.chosen.phrase, "50 points and 10 blocks")
 
+    def test_longer_line_is_judged_against_the_claim_we_would_keep(self) -> None:
+        # The two-stat line is not rare enough to replace "40 points", so it is
+        # refused. The three-stat line is much rarer than "40 points" and should
+        # still be said.
+        selection = select_combo(
+            [
+                scored("40 points", 20, ["pts>=40"]),
+                scored("40 points and 5 steals", 8, ["pts>=40", "stl>=5"]),
+                scored(
+                    "40 points, 5 steals, and 8 threes",
+                    3,
+                    ["pts>=40", "stl>=5", "fg3m>=8"],
+                ),
+            ],
+            max_prior=25,
+        )
+        assert selection.chosen is not None
+        self.assertEqual(selection.chosen.phrase, "40 points, 5 steals, and 8 threes")
+        refused = [combo.phrase for combo, _reason in selection.dominated]
+        self.assertIn("40 points and 5 steals", refused)
+
     def test_gain_rule_boundaries(self) -> None:
         self.assertFalse(gain_worth_it(0, 0))
         self.assertTrue(gain_worth_it(1, 0))

@@ -17,7 +17,7 @@ The checker does this instead:
 3. Enumerate combinations of those facts, up to three.
 4. Ask the database, for each combination, how many earlier player-games reached every threshold, how many distinct players that was, and the most recent earlier date.
 5. Drop combinations with more than 25 earlier games. That cutoff is `DEFAULT_MAX_PRIOR_GAMES` in `statigami/notable.py`.
-6. Keep an extra stat only when it makes the line substantially rarer: it cuts the earlier-game count to a third or less (and by at least 3), or the shorter line has happened before and the longer one has not. When two phrasings are equally rare, the shorter one wins.
+6. Keep an extra stat only when it makes the line substantially rarer than the shorter claim that would actually be said: it cuts that count to a third or less (and by at least 3), or the shorter claim has happened before and the longer one has not. A phrasing that was already refused does not block a rarer line. When two phrasings are equally rare, the shorter one wins.
 
 An ordinary line, including a plain 30-point night or a plain triple-double in the modern league, produces no claim.
 

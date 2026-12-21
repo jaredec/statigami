@@ -51,6 +51,18 @@ CREATE INDEX IF NOT EXISTS idx_player_games_stl_blk ON player_games(stl, blk);
 """
 
 
+def readonly_sqlite_uri(posix_path: str) -> str:
+    """Build a SQLite URI that opens an absolute path read-only.
+
+    A Windows path such as ``C:/db.sqlite`` does not start with ``/``. SQLite
+    treats ``file:C:/...`` as relative, so the URI needs a leading slash:
+    ``file:///C:/db.sqlite``.
+    """
+    if not posix_path.startswith("/"):
+        posix_path = "/" + posix_path
+    return "file://" + quote(posix_path, safe="/:") + "?mode=ro"
+
+
 def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
     destination = Path(path)
     if readonly:
@@ -58,7 +70,7 @@ def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
             raise FileNotFoundError(
                 f"No database at {destination}. Run: python -m statigami load"
             )
-        uri = "file:" + quote(destination.resolve().as_posix(), safe="/") + "?mode=ro"
+        uri = readonly_sqlite_uri(destination.resolve().as_posix())
         connection = sqlite3.connect(uri, uri=True)
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
