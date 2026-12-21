@@ -711,36 +711,41 @@ def gain_worth_it(simpler_games: int, richer_games: int) -> bool:
 
 
 def _is_proper_subset(smaller: ScoredCombo, larger: ScoredCombo) -> bool:
-    left = {fact.key for fact in smaller.facts}
-    right = {fact.key for fact in larger.facts}
-    if left < right:
-        return True
-    return _looser_thresholds(smaller, larger)
+    """True when ``smaller`` is a claim we would say instead of ``larger``.
 
-
-def _looser_thresholds(smaller: ScoredCombo, larger: ScoredCombo) -> bool:
-    """True when ``smaller`` is the same phrase with a less strict bar.
-
-    50 points is that phrase for 54 points. If they are equally rare, say 50.
+    That includes the same facts with a lower bar, a shared fact plus an extra
+    stat, and a shorter absence plus an extra stat. A 5-game return is the
+    shorter claim for a 10-game return with 0 turnovers.
     """
-    if len(smaller.facts) != len(larger.facts) or not smaller.facts:
+    if not smaller.facts or len(smaller.facts) > len(larger.facts):
         return False
     used = [False] * len(larger.facts)
-    looser = False
+    richer = len(smaller.facts) < len(larger.facts)
     for fact in smaller.facts:
         match_at = None
         for index, other in enumerate(larger.facts):
-            if used[index] or not _same_threshold_family(fact, other):
+            if used[index] or not _weaker_or_same(fact, other):
                 continue
-            if _as_loose_as(fact, other):
-                match_at = index
-                break
+            match_at = index
+            break
         if match_at is None:
             return False
         used[match_at] = True
-        if not _same_bar(fact, larger.facts[match_at]):
-            looser = True
-    return looser
+        if not _same_claim(fact, larger.facts[match_at]):
+            richer = True
+    return richer
+
+
+def _weaker_or_same(weaker: Fact, stronger: Fact) -> bool:
+    if weaker.key == stronger.key:
+        return True
+    return _same_threshold_family(weaker, stronger) and _as_loose_as(weaker, stronger)
+
+
+def _same_claim(left: Fact, right: Fact) -> bool:
+    if left.key == right.key:
+        return True
+    return _same_threshold_family(left, right) and _same_bar(left, right)
 
 
 def _same_threshold_family(left: Fact, right: Fact) -> bool:

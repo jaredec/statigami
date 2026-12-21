@@ -192,6 +192,40 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("at least 5 team games", selection.chosen.phrase)
         self.assertEqual(len(selection.dominated), 1)
 
+    def test_longer_return_with_an_extra_stat_uses_the_shorter_return(self) -> None:
+        short = return_fact(47, 5)
+        long = return_fact(47, 10)
+        assert short is not None and long is not None
+        turnover = Fact(
+            key="tov<=0", kind="low", threshold=0, label="0 turnovers", order=1, column="tov"
+        )
+        small_drop = ScoredCombo(
+            facts=(long, turnover),
+            phrase=f"{long.label} and 0 turnovers",
+            prior_games=6,
+            prior_players=3,
+        )
+        worth_it = ScoredCombo(
+            facts=(long, turnover),
+            phrase=f"{long.label} and 0 turnovers",
+            prior_games=0,
+            prior_players=0,
+        )
+        short_combo = ScoredCombo(
+            facts=(short,), phrase=short.label, prior_games=8, prior_players=4
+        )
+        long_combo = ScoredCombo(
+            facts=(long,), phrase=long.label, prior_games=8, prior_players=4
+        )
+        skipped = select_combo([long_combo, small_drop, short_combo], max_prior=25)
+        assert skipped.chosen is not None
+        self.assertIn("at least 5 team games", skipped.chosen.phrase)
+        self.assertNotIn("0 turnovers", skipped.chosen.phrase)
+        kept = select_combo([long_combo, worth_it, short_combo], max_prior=25)
+        assert kept.chosen is not None
+        self.assertIn("0 turnovers", kept.chosen.phrase)
+        self.assertEqual(kept.chosen.prior_games, 0)
+
     def test_return_facts_include_the_shorter_gaps(self) -> None:
         gaps = [fact.missed_games for fact in return_facts(47, 7)]
         self.assertEqual(gaps, [5, 6, 7])
