@@ -154,6 +154,27 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(top.pick)
         self.assertIn("run", top.also_families)
 
+    def test_label_says_check_when_it_needs_checking(self) -> None:
+        def label(**changes: object) -> str:
+            return Flag("2015-01-01", "A", "T", "T vs. U", "", "x", "x", 0, "since", None, None, 3.0, **changes).label
+
+        self.assertEqual(label(), "maybe")
+        self.assertEqual(label(pick=True), "POST THIS")
+        self.assertEqual(label(pick=True, check_first="gaps"), "CHECK, THEN POST")
+
+    def test_teammate_flags_show_their_own_numbers(self) -> None:
+        past = history(game("2014-01-01", player_id=5))
+        found = flags(
+            past, game("2015-01-01", player_name="C", pts=43, ast=14),
+            game("2015-01-01", player_id=2, player_name="D", pts=12, ast=15),
+        )
+        self.assertEqual(find(found, "14+ assists each").line, "D: 12 pts, 4 reb, 15 ast; C: 43 pts, 4 reb, 14 ast")
+
+    def test_a_bad_night_can_be_the_post(self) -> None:
+        past = history(*(game(f"2012-01-{d:02d}", season=2012, player_id=d, player_name=f"P{d}", tov=11) for d in range(1, 4)))
+        top = rank(flags(past, game("2015-01-01", tov=11)), 5)[0]
+        self.assertEqual((top.claim, top.pick), ("11+ turnovers", True))
+
     def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
         start = game("1946-11-01", season=1947, player_id=90)
         wilt = game("1968-01-01", season=1968, player_id=13, player_name="Wilt", pts=53, ast=14, tov=0)

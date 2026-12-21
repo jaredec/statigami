@@ -31,6 +31,7 @@ SPANS = (3, 5, 10)
 MAX_PLAYERS = 2
 MIN_START = 10
 MAX_START = 60
+MAX_NEW_TEAM = 25  # Past that, nobody thinks of him as new.
 
 
 @dataclass(frozen=True)
@@ -239,7 +240,7 @@ class Stretches:
         mine = history.franchise.get((str(row.team_abbreviation), int(row.season)), str(row.team_abbreviation))
         other = np.flatnonzero(self.team_names[past] != mine)
         joined = int(other[-1]) + 1 if len(other) else 0
-        if joined and MIN_START <= len(log) - joined <= MAX_START and (len(log) - joined) % 5 == 0:
+        if joined and MIN_START <= len(log) - joined <= MAX_NEW_TEAM and (len(log) - joined) % 5 == 0:
             sweep("new team", self.new_teams, NEW_TEAM, joined, _new_team_words, len(log) - joined)
         found.extend(self._streak(log[opened:], cut, row.player_id))
         return found

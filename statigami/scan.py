@@ -68,6 +68,9 @@ REPEAT_DAYS = 7
 # "First since" someone last month is not a story, unless only one has ever done it.
 STALE_DAYS = 365
 CLEARLY_BETTER = 1.0
+BAD_NIGHT = 3.0
+# Averages and totals from the start of a season are slower stories than one night.
+START_COST = 0.25
 # The best one or two a night, if they are good enough, are marked "post this".
 POST_SCORE = 1.0
 POST_PER_NIGHT = 2
@@ -130,6 +133,12 @@ class Flag:
     also: list[str] = field(default_factory=list)
     # Families told by the "also" lines, so they count as told too.
     also_families: list[str] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        if not self.pick:
+            return "maybe"
+        return "CHECK, THEN POST" if self.check_first else "POST THIS"
 
     @property
     def family(self) -> str:
@@ -363,19 +372,22 @@ def leads_all(games: pd.DataFrame) -> np.ndarray:
 def team_table(games: pd.DataFrame) -> pd.DataFrame:
     """One row per team per game: the best few players, totals, and margin."""
     keys = ["game_id", "team_abbreviation"]
+    if "line" not in games:
+        games = games.assign(line="")
     base = games.groupby(keys, sort=False).agg(
         game_date=("game_date", "first"), season=("season", "first"),
         matchup=("matchup", "first"), score=("pts", "sum"), threes=("fg3m", "sum"),
         players=("player_id", "size"),
     )
     for stat, depth in (("pts", 3), ("reb", 2), ("ast", 2), ("blk", 2), ("tens", 2)):
-        ranked = games[[*keys, stat, "player_name"]].sort_values(stat, ascending=False, kind="stable")
+        ranked = games[[*keys, stat, "player_name", "line"]].sort_values(stat, ascending=False, kind="stable")
         ranked = ranked[ranked[stat].notna()]
         place = ranked.groupby(keys, sort=False).cumcount()
         for rank in range(depth):
             part = ranked[place == rank].set_index(keys)
             base[f"{stat}{rank + 1}"] = part[stat]
             base[f"{stat}{rank + 1}_name"] = part["player_name"]
+            base[f"{stat}{rank + 1}_line"] = part["line"]
     base = base.reset_index()
     total = base.groupby("game_id")["score"].transform("sum")
     pair = base.groupby("game_id")["score"].transform("size") == 2
@@ -434,6 +446,15 @@ def pair_table(games: pd.DataFrame) -> pd.DataFrame:
     return both.sort_values(["game_date", "game_id"], kind="stable").reset_index(drop=True)
 
 
+def pair_line(pair: Any) -> str:
+    """Each teammate's own numbers, not the team's."""
+    def one(name: str, tail: str) -> str:
+        shown = [(int(getattr(pair, stat + tail)), noun) for stat, noun in zip(PAIR_STATS, ("pts", "reb", "ast", "threes", "FT")) if getattr(pair, stat + tail) == getattr(pair, stat + tail)]
+        return f"{name}: " + ", ".join(f"{value} {noun}" for value, noun in shown)
+
+    return f"{one(pair.player_name, '')}; {one(pair.player_name_2, '_2')}"
+
+
 def scan_pairs(history: History, tonight: pd.DataFrame, day: str) -> list[Flag]:
     """Two teammates who both hit the same set of marks."""
     past = history.pairs[history.pairs["game_date"] < day]
@@ -474,7 +495,7 @@ def scan_pairs(history: History, tonight: pd.DataFrame, day: str) -> list[Flag]:
                 known = named(last)
                 flag = Flag(
                     day, join([pair.player_name, pair.player_name_2]), pair.team_abbreviation, pair.matchup,
-                    f"{int(pair.pts)} and {int(pair.pts_2)} pts", "teammates",
+                    pair_line(pair), "teammates",
                     "two teammates each with " + join([f"{points}+ points", *(f"{v}+ {n}" for _s, v, n in chosen)]),
                     len(old), f"since {season_label(since)}", None, None,
                     interest(len(old), 1 + (size - 1) / 2, day, None if known is None else known[1]),
@@ -501,6 +522,10 @@ def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Fla
             )
         )
     return flags
+
+
+def margin_words(margin: float) -> str:
+    return "unknown" if margin != margin else f"{int(margin):+d}"
 
 
 def floor_to(value: float, step: int) -> int:
@@ -683,6 +708,13 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
         if {"pts", "reb", "ast"} <= used:
             flags[-1].score += 0.6
+        # A strange bad night is as good a story as a great one.
+        bad = claim.kind == "low number" or any(name == "tov" and op == ">=" for name, op, _v in claim.conditions)
+        if bad or (claim.kind == "plus-minus" and row.plus_minus < 0):
+            flags[-1].score += BAD_NIGHT + 1.5 * (claim.parts - 1)  # The pile-up is the point.
+        elif claim.parts == 2 and count > 10:
+            flags.pop()  # Two stats together should be rarer than this.
+            continue
         # A huge night beats a season average.
         if used & {"pts", "fgm", "fg_pct", "triple"}:
             size = float(np.nansum([row.pts, 0.7 * row.reb, row.ast]))
@@ -719,6 +751,7 @@ def row_flag(
     if kind in RUNS:
         score += float(max(-1.0, min(1.0, (row.pts + 0.7 * row.reb + row.ast - 38) / 15))) if row.pts == row.pts else 0
         score -= 0.4 * len(stats & {"stl", "blk"})
+        score -= START_COST * (kind in {"season start", "rookie start", "new team"})
     flag = Flag(
         row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), kind, text,
         earlier, f"since {season_label(since)}", None, None, score,
@@ -807,8 +840,13 @@ def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool
                 return join([str(item[f"{stem}{rank + 1}_name"]) for rank in range(count)]), str(item["game_date"])
 
             known = named(last)
+            shown = f"{team.team_abbreviation} {int(team.score)}, margin {margin_words(team.margin)}"
+            if kind == "teammates":
+                stem = "pts" if conditions[0][0] == "duo" else conditions[0][0][:-1]
+                count = 3 if conditions[0][0] == "pts3" else 2
+                shown = "; ".join(f"{getattr(team, f'{stem}{n + 1}_name')}: {getattr(team, f'{stem}{n + 1}_line')}" for n in range(count))
             flag = Flag(
-                day, who, team.team_abbreviation, team.matchup, f"{team.team_abbreviation} {int(team.score)}",
+                day, who, team.team_abbreviation, team.matchup, shown,
                 kind, text, len(old), f"since {season_label(since)}", None, None,
                 interest(len(old), 1, day, None if known is None else known[1]),
                 bref_url(team.matchup, day, int(team.season)),
@@ -872,6 +910,10 @@ def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> 
     games = games.copy()
     games["leads_all"] = leads_all(games)
     flags: list[Flag] = []
+    games["line"] = [
+        ", ".join(f"{int(value)} {noun}" for value, noun in zip(numbers, ("pts", "reb", "ast")) if value == value)
+        for numbers in games[["pts", "reb", "ast"]].itertuples(index=False)
+    ]
     teams = team_table(games)
     wins = win_column(games, teams)
     for row, won in zip(games.itertuples(), wins):
@@ -944,11 +986,11 @@ def format_flags(by_day: dict[str, list[Flag]], lines: dict[str, int] | None = N
             continue
         out.append(f"{day}{size}")
         for item in flags:
-            out.append(f"  {'POST THIS' if item.pick else 'maybe'}: {item.who} ({item.matchup}), {item.claim}")
+            out.append(f"  {item.label}: {item.who} ({item.matchup}), {item.claim}")
             out.append(f"      {item.wording}")
             out.append(f"      {item.line} | {item.count()}")
             if item.check_first:
-                out.append(f"      CHECK FIRST: {item.check_first}")
+                out.append(f"      CHECK: {item.check_first}")
             for extra in item.also:
                 out.append(f"      also: {extra}")
             if item.check_url:
@@ -983,4 +1025,4 @@ def run(
     total = sum(len(flags) for flags in by_day.values())
     span = f"History: {len(history.games):,} player-games, {history.dates[0]} to {history.dates[-1]}."
     picks = sum(item.pick for flags in by_day.values() for item in flags)
-    return format_flags(by_day, lines) + f"\n\n{total} flags, {picks} marked POST THIS. {span}\nCheck each one by hand before posting."
+    return format_flags(by_day, lines) + f"\n\n{total} flags, {picks} worth posting. {span}\nCheck each one by hand before posting."
