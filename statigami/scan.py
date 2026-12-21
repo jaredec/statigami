@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 from statigami.db import open_history, require_games
+from statigami.stretches import Stretches
 
 STATS = (
     "min", "pts", "reb", "ast", "stl", "blk", "fg3m", "fgm", "fga", "ftm",
@@ -52,6 +53,8 @@ COMPLETE_SINCE = {
 MAX_EARLIER = {1: 40, 2: 20, 3: 6}
 MAX_STREAKS = 20
 MAX_TEAM = 20
+# Teammates matching on several stats: under 30 points each, then 30 or more.
+MAX_PAIR = (0, 6)
 # An extra stat must cut the count to a third, or it is only decoration.
 GAIN = 3
 
@@ -73,14 +76,6 @@ LAST_FIVE = (
     ("pts", "points", 170, 5), ("reb", "rebounds", 85, 1), ("ast", "assists", 65, 1),
     ("fg3m", "threes", 32, 1), ("blk", "blocks", 24, 1), ("stl", "steals", 19, 1),
 )
-
-
-# stat, noun, floor. A career high is only worth saying when the number is big.
-CAREER = (
-    ("pts", "points", 40), ("reb", "rebounds", 20), ("ast", "assists", 16),
-    ("fg3m", "threes", 9), ("stl", "steals", 7), ("blk", "blocks", 8),
-)
-CAREER_GAMES = 82
 
 
 @dataclass(frozen=True)
@@ -110,15 +105,15 @@ class Flag:
     check_url: str | None = None
     last_url: str | None = None
     older: str | None = None
+    counts_players: bool = False
     also: list[str] = field(default_factory=list)
 
     def sentence(self) -> str:
-        if self.kind == "career high":
-            return f"his previous best was {self.last_who} on {self.last_date}"
         if self.earlier == 0:
-            text = f"no earlier case in this database {self.since}"
+            text = f"{'no other player' if self.counts_players else 'no earlier case'} in this database {self.since}"
         else:
-            times = "earlier case" if self.earlier == 1 else "earlier cases"
+            unit = "other player" if self.counts_players else "earlier case"
+            times = unit if self.earlier == 1 else unit + "s"
             text = f"{self.earlier} {times} {self.since}, last by {self.last_who} on {self.last_date}"
         if self.older:
             text += f" (but {self.older} did it before then, when the records have gaps)"
@@ -211,10 +206,13 @@ class History:
         self._last_five()
         self.values["leads_all"] = leads_all(games)
         self.teams = team_table(games)
+        self.wins = win_column(games, self.teams)
+        self.pairs = pair_table(games)
         self._matches: dict[tuple, np.ndarray] = {}
         self._season_start = {
             int(year): int(np.argmax(self.seasons >= year)) for year in np.unique(self.seasons)
         }
+        self.stretches = Stretches(self)
 
     # Context for every past game, all at once.
     def _team_dates(self) -> None:
@@ -320,6 +318,94 @@ def team_table(games: pd.DataFrame) -> pd.DataFrame:
     base["margin"] = np.where(pair, 2 * base["score"] - total, np.nan)
     base["duo"] = base["pts1"] + base["pts2"]
     return base.sort_values(["game_date", "game_id"], kind="stable").reset_index(drop=True)
+
+
+def win_column(games: pd.DataFrame, teams: pd.DataFrame) -> np.ndarray:
+    """1 for a win, 0 for a loss, blank when the game is missing a team."""
+    margin = teams.set_index(["game_id", "team_abbreviation"])["margin"]
+    margin = margin[~margin.index.duplicated()]
+    keys = pd.MultiIndex.from_frame(games[["game_id", "team_abbreviation"]])
+    values = margin.reindex(keys).to_numpy()
+    return np.where(np.isnan(values), np.nan, values > 0).astype("float32")
+
+
+PAIR_STATS = ("pts", "reb", "ast", "fg3m", "ftm")
+
+
+def pair_table(games: pd.DataFrame) -> pd.DataFrame:
+    """Teammates who both scored 25+, with the lower of the two numbers in each stat."""
+    keep = games[games["pts"] >= 25][["game_id", "team_abbreviation", "game_date", "season", "matchup", "player_id", "player_name", *PAIR_STATS]]
+    both = keep.merge(keep[["game_id", "team_abbreviation", "player_id", "player_name", *PAIR_STATS]], on=["game_id", "team_abbreviation"], suffixes=("", "_2"))
+    both = both[both["player_id"] < both["player_id_2"]].copy()
+    for stat in PAIR_STATS:
+        # A blank for either player stays blank.
+        both[f"low_{stat}"] = np.minimum(both[stat].to_numpy(), both[f"{stat}_2"].to_numpy())
+    return both.sort_values(["game_date", "game_id"], kind="stable").reset_index(drop=True)
+
+
+def scan_pairs(history: History, tonight: pd.DataFrame, day: str) -> list[Flag]:
+    """Two teammates who both hit the same set of marks."""
+    past = history.pairs[history.pairs["game_date"] < day]
+    flags: list[Flag] = []
+    for pair in tonight.itertuples():
+        points = floor_to(pair.low_pts, 5)
+        options = [
+            (stat, value, noun)
+            for stat, value, noun in (
+                ("reb", floor_to(pair.low_reb, 5) if pair.low_reb >= 10 else 0, "rebounds"),
+                ("ast", floor_to(pair.low_ast, 5) if pair.low_ast >= 5 else 0, "assists"),
+                ("fg3m", int(pair.low_fg3m) if pair.low_fg3m >= 4 else 0, "threes"),
+                ("ftm", int(pair.low_ftm) if pair.low_ftm >= 7 else 0, "free throws"),
+            )
+            if value
+        ]
+        counts: dict[tuple, int] = {}
+        for size in range(1, len(options) + 1):
+            for chosen in itertools.combinations(options, size):
+                since = history.since({"pts", *(stat for stat, _v, _n in chosen)})
+                old = past[(past["season"] >= since) & (past["low_pts"] >= points)]
+                for stat, value, _noun in chosen:
+                    old = old[old[f"low_{stat}"] >= value]
+                counts[chosen] = len(old)
+                shorter = [counts[part] for n in range(1, size) for part in itertools.combinations(chosen, n)]
+                if len(old) > MAX_PAIR[points >= 30] or (shorter and len(old) * GAIN > min(shorter)):
+                    continue
+                last = old.iloc[-1] if len(old) else None
+                last_date = None if last is None else str(last["game_date"])
+                flags.append(
+                    Flag(
+                        day, join([pair.player_name, pair.player_name_2]), pair.team_abbreviation, pair.matchup,
+                        f"{int(pair.pts)} and {int(pair.pts_2)} pts", "teammates",
+                        "two teammates each with " + join([f"{points}+ points", *(f"{v}+ {n}" for _s, v, n in chosen)]),
+                        len(old), f"since {season_label(since)}",
+                        None if last is None else join([last["player_name"], last["player_name_2"]]), last_date,
+                        interest(len(old), 1 + (size - 1) / 2, day, last_date),
+                        bref_url(pair.matchup, day, int(pair.season)),
+                        None if last is None else bref_url(last["matchup"], last_date, int(last["season"])),
+                    )
+                )
+    return flags
+
+
+def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Flag]:
+    known = history.rows_of.get(row.player_id, np.empty(0, dtype=int))
+    before = known[: np.searchsorted(known, cut)]
+    flags = []
+    for item in history.stretches.for_line(row, won, before, cut):
+        last = item.last_row
+        last_date = None if last is None else str(history.dates[last])
+        flags.append(
+            Flag(
+                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), item.kind, item.text,
+                item.players, f"since {season_label(item.since)}",
+                None if last is None else history.names[last], last_date,
+                interest(item.players, 1 + (item.parts - 1) / 3, row.game_date, last_date),
+                bref_url(row.matchup, row.game_date, row.season),
+                None if last is None else bref_url(history.games["matchup"].iat[last], last_date, int(history.seasons[last])),
+                counts_players=True,
+            )
+        )
+    return flags
 
 
 def floor_to(value: float, step: int) -> int:
@@ -505,7 +591,6 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         # On a tie, lead with what people notice first.
         used = {name for name, _op, _value in claim.conditions}
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
-    flags.extend(career_highs(history, row, context["before"]))
     for name, length in context["streaks"].items():
         if length < 3:
             continue
@@ -518,33 +603,6 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         if length % 5 and len(shorter) - 1 <= MAX_STREAKS:
             continue
         flag("streak", f"{length} straight {name} in one season", inside, older, since, 1)
-    return flags
-
-
-def career_highs(history: History, row: Any, before: np.ndarray) -> list[Flag]:
-    if len(before) < CAREER_GAMES:
-        return []
-    if history.first_season > 1947 and history.seasons[before[0]] == history.first_season:
-        return []  # His career may have started before this file does.
-    flags = []
-    for stat, noun, floor in CAREER:
-        value = getattr(row, stat)
-        past = history.values[stat][before]
-        if not value >= floor or np.isnan(past).all():
-            continue
-        best = np.nanmax(past)
-        if value <= best:
-            continue
-        where = int(before[np.flatnonzero(past == best)[-1]])
-        then = str(history.dates[where])
-        flags.append(
-            Flag(
-                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row),
-                "career high", f"career-high {int(value)} {noun}", 0, "in his career",
-                f"{int(best)} {noun}", then, -4.0, bref_url(row.matchup, row.game_date, row.season),
-                bref_url(history.games["matchup"].iat[where], then, int(history.seasons[where])),
-            )
-        )
     return flags
 
 
@@ -650,9 +708,14 @@ def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> 
     games = games.copy()
     games["leads_all"] = leads_all(games)
     flags: list[Flag] = []
-    for row in games.itertuples():
+    teams = team_table(games)
+    wins = win_column(games, teams)
+    for row, won in zip(games.itertuples(), wins):
         flags.extend(scan_line(history, row, cut, final=final))
-    flags.extend(scan_teams(history, team_table(games), day, final=final))
+        if final:  # Totals and averages move until the game ends.
+            flags.extend(scan_stretches(history, row, float(won), cut))
+    flags.extend(scan_teams(history, teams, day, final=final))
+    flags.extend(scan_pairs(history, pair_table(games), day))
     return flags
 
 

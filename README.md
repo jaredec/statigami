@@ -21,14 +21,23 @@ python -m statigami scan --db PATH --live boxscore.json    # NBA live box score 
 python -m statigami scan --db PATH --days 14 --json
 ```
 
-`scan` looks at single games (high and low numbers, shooting, turnovers), streaks, five-game totals, the first game back after missed games, teammates, game highs, career highs, and team results. It does not cover age, draft position, halves, or clutch plays.
+`scan` looks at:
+
+- one game: high and low numbers, shooting, turnovers, game highs, and the first game back after missed games
+- the last 3, 5, or 10 games: several totals together
+- the start of a season, a rookie's start, and the first games with a new team
+- streaks, including straight games that hit several marks at once
+- teammates in the same game, and team results
+
+It does not cover ages, franchise firsts, quarters, shot distance, or clutch plays. Career highs are left out on purpose.
 
 Rules it follows:
 
 - Only games on earlier dates count. A missing stat is never read as zero.
 - Rebounds, assists, steals, blocks, turnovers, and attempts count from 1983-84, threes from 1979-80, points from the start of the file. An older match is mentioned, not counted.
 - A claim that a later play could undo, such as zero turnovers, waits for the final.
-- A streak is flagged when it first becomes rare, then every fifth game.
+- A streak or a stretch is flagged when it first becomes rare, not every night after.
+- Stretch claims count players, not games, so one player's hot month counts once.
 
 Each flag prints Basketball-Reference links to check by hand. `scan` never fetches those pages, and it never posts. The limits are constants at the top of `statigami/scan.py`.
 
@@ -142,6 +151,7 @@ statigami/notable.py       thresholds, combinations, and the "simple to say" rul
 statigami/coverage.py      which seasons each stat can support
 statigami/rarity.py        database counts, scope, and the live FLAG/SKIP decision
 statigami/scan.py          fast scan of whole nights
+statigami/stretches.py     claims about several games at once
 statigami/sample.py        the sample note
 statigami/db.py            SQLite schema and DuckDB reader
 tests/                     unit tests, no network and no bulk data

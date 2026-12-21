@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import unittest
+
+from test_scan import find, flags, game, history
+
+
+def run_of(player: int, name: str, season: int, count: int, month: int = 1, **stats: object):
+    return [
+        game(f"{season}-{month:02d}-{d:02d}", season=season, player_id=player, player_name=name,
+             team_abbreviation=stats.get("team", f"T{player}"), **{k: v for k, v in stats.items() if k != "team"})
+        for d in range(1, count + 1)
+    ]
+
+
+class StretchTests(unittest.TestCase):
+    def test_five_game_totals_count_each_player_once(self) -> None:
+        old = run_of(2, "Old Star", 2010, 9, pts=34, ast=12, reb=5)
+        mine = run_of(1, "Now", 2015, 4, pts=33, ast=11, reb=5)
+        found = flags(history(*old, *mine), game("2015-01-05", pts=33, ast=11, reb=5, team_abbreviation="T1", player_name="Now"))
+        item = find(found, "over his last 5 games")
+        self.assertEqual(item.claim, "165+ points and 55+ assists over his last 5 games")
+        self.assertEqual((item.earlier, item.last_who), (1, "Old Star"))
+        self.assertIn("1 other player", item.sentence())
+
+    def test_the_same_run_is_not_news_again_the_next_night(self) -> None:
+        mine = run_of(1, "Now", 2015, 5, pts=33, ast=11)
+        found = flags(history(*mine), game("2015-01-06", pts=33, ast=11, team_abbreviation="T1"))
+        self.assertIsNone(find(found, "over his last 5 games"))
+
+    def test_stretches_wait_for_the_final_and_stay_in_one_season(self) -> None:
+        mine = run_of(1, "Now", 2015, 4, pts=33, ast=11)
+        line = game("2015-01-05", pts=33, ast=11, team_abbreviation="T1")
+        self.assertIsNone(find(flags(history(*mine), line, final=False), "over his last"))
+        next_year = {**line, "game_date": "2016-01-05", "season": 2016}
+        self.assertIsNone(find(flags(history(*mine), next_year), "over his last"))
+
+    def test_blank_stats_never_support_a_total(self) -> None:
+        mine = run_of(1, "Now", 2015, 4, pts=33, ast=11)
+        mine[1]["ast"] = None
+        found = flags(history(*mine), game("2015-01-05", pts=33, ast=11, team_abbreviation="T1"))
+        self.assertIsNone(find(found, "assists over his last 5"))
+
+    def test_season_start_with_wins(self) -> None:
+        mine = run_of(1, "Now", 2015, 9, pts=36)
+        rivals = [
+            game(row["game_date"], game_id=row["game_id"], season=2015, player_id=50, team_abbreviation="OPP", pts=5)
+            for row in mine
+        ]
+        others = [row for p in range(10, 16) for row in run_of(p, f"P{p}", 2010, 10, pts=36)]
+        tonight = game("2015-01-10", pts=36, team_abbreviation="T1", game_id="n")
+        rival = game("2015-01-10", player_id=50, team_abbreviation="OPP", game_id="n", pts=5)
+        item = find(flags(history(*others, *mine, *rivals), tonight, rival), "first 10 games of a season")
+        self.assertIn("with 10+ wins", item.claim)
+        self.assertEqual(item.earlier, 0)
+
+    def test_rookie_start_ignores_veterans(self) -> None:
+        early = run_of(9, "Filler", 2005, 1)
+        veteran = run_of(2, "Vet", 2009, 10, pts=5) + run_of(2, "Vet", 2010, 10, pts=30)
+        mine = run_of(1, "Kid", 2015, 9, pts=26)
+        found = flags(history(*early, *veteran, *mine), game("2015-01-10", pts=26, team_abbreviation="T1"))
+        self.assertEqual(find(found, "first 10 games of his career").earlier, 0)
+
+    def test_new_team(self) -> None:
+        before = run_of(1, "Mover", 2014, 3, team="OLD")
+        mine = run_of(1, "Mover", 2015, 9, team="NEW", fg3m=5, stl=3)
+        found = flags(history(*before, *mine), game("2015-01-10", team_abbreviation="NEW", fg3m=5, stl=3))
+        self.assertEqual(find(found, "with a team").claim, "30+ steals and 50+ threes in his first 10 games with a team")
+
+    def test_streak_of_several_marks(self) -> None:
+        others = [row for p in range(10, 16) for row in run_of(p, f"P{p}", 2010, 3, pts=36, reb=6, ast=6)]
+        mine = run_of(1, "Now", 2015, 3, pts=36, reb=6, ast=6)
+        found = flags(history(*others, *mine), game("2015-01-04", pts=36, reb=6, ast=6, team_abbreviation="T1"))
+        self.assertIsNotNone(find(found, "4 straight games with 35+ points /"))
+
+    def test_teammates_matching_on_several_stats(self) -> None:
+        past = history(
+            game("2014-01-01", player_id=5, player_name="A", pts=36, fg3m=5, ftm=8, game_id="x"),
+            game("2014-01-01", player_id=6, player_name="B", pts=37, fg3m=2, ftm=9, game_id="x"),
+        )
+        found = flags(
+            past, game("2015-01-01", pts=42, fg3m=8, ftm=8, player_name="C"),
+            game("2015-01-01", player_id=2, player_name="D", pts=35, fg3m=5, ftm=8),
+        )
+        item = find(found, "two teammates each with 35+ points, 5+ threes")
+        self.assertEqual((item.who, item.earlier), ("C and D", 0))
+
+    def test_no_career_highs(self) -> None:
+        mine = [row for month in (1, 2, 3, 4) for row in run_of(1, "Now", 2014, 28, month=month)]
+        found = flags(history(*run_of(9, "F", 2005, 1), *mine), game("2015-01-01", pts=44))
+        self.assertFalse(any("career" in item.claim for item in found))
+
+
+if __name__ == "__main__":
+    unittest.main()
