@@ -738,13 +738,25 @@ def _looser_thresholds(smaller: ScoredCombo, larger: ScoredCombo) -> bool:
         if match_at is None:
             return False
         used[match_at] = True
-        if fact.threshold != larger.facts[match_at].threshold:
+        if not _same_bar(fact, larger.facts[match_at]):
             looser = True
     return looser
 
 
 def _same_threshold_family(left: Fact, right: Fact) -> bool:
-    return left.kind == right.kind and left.kind in {"stat", "low"} and left.column == right.column
+    if left.kind != right.kind or left.column != right.column:
+        return False
+    if left.kind in {"stat", "low"}:
+        return True
+    if left.kind == "return":
+        return left.threshold == right.threshold
+    return False
+
+
+def _same_bar(left: Fact, right: Fact) -> bool:
+    if left.kind == "return":
+        return left.missed_games == right.missed_games
+    return left.threshold == right.threshold
 
 
 def _as_loose_as(weaker: Fact, stronger: Fact) -> bool:
@@ -752,6 +764,8 @@ def _as_loose_as(weaker: Fact, stronger: Fact) -> bool:
         return weaker.threshold <= stronger.threshold
     if weaker.kind == "low":
         return weaker.threshold >= stronger.threshold
+    if weaker.kind == "return":
+        return weaker.missed_games <= stronger.missed_games
     return False
 
 

@@ -829,6 +829,112 @@ class SameDayTests(HistoryCase):
         self.assertTrue(shared)
         self.assertTrue(any(combo.prior_games == 0 for combo in shared))
 
+    def test_null_player_id_on_the_live_game_does_not_abort(self) -> None:
+        connection = self.open_sqlite(
+            [
+                game(
+                    player_id=None,
+                    player_name="Unknown",
+                    game_id="g-live",
+                    game_date="2026-12-21",
+                    season=2027,
+                    pts=12,
+                    tip_time="18:00",
+                ),
+                game(
+                    player_id=2,
+                    player_name="Morning",
+                    game_id="g-morning",
+                    game_date="2026-12-21",
+                    season=2027,
+                    pts=40,
+                    tip_time="9:05",
+                ),
+            ],
+            tip_column=True,
+        )
+        result = check_live_line(
+            connection,
+            live(pts=40, player_id=9, game_id="g-live", game_date="2026-12-21", tip_time="20:00"),
+        )
+        self.assertIn(result.decision, {"FLAG", "SKIP"})
+        matched = [combo for combo in result.scored if combo.phrase == "40 points"]
+        self.assertEqual(matched[0].last_player_name, "Morning")
+
+    def test_return_gaps_scan_the_history_once(self) -> None:
+        rows = [
+            game(
+                player_id=1000 + index,
+                player_name=f"Scorer {index}",
+                game_id=f"filler-{index}",
+                game_date=f"2024-01-{(index % 28) + 1:02d}",
+                season=2024,
+                pts=50,
+            )
+            for index in range(30)
+        ]
+        rows.append(
+            game(
+                player_id=30,
+                player_name="Live",
+                team_abbreviation="NYK",
+                game_id="prev",
+                game_date="2026-10-01",
+                season=2027,
+                pts=12,
+            )
+        )
+        for index in range(8):
+            rows.append(
+                game(
+                    player_id=80 + index,
+                    player_name=f"Knick {index}",
+                    team_abbreviation="NYK",
+                    game_id=f"miss-{index}",
+                    game_date=f"2026-10-{index + 3:02d}",
+                    season=2027,
+                    pts=10,
+                )
+            )
+        connection = self.open_sqlite(rows)
+
+        class _CountingConnection:
+            def __init__(self, inner):
+                self._inner = inner
+                self.scans = 0
+
+            def execute(self, sql, params=()):
+                if "LAG(game_date)" in str(sql):
+                    self.scans += 1
+                return self._inner.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        counted = _CountingConnection(connection)
+        result = check_live_line(
+            counted,
+            PlayerLine(
+                player_name="Live",
+                player_id=30,
+                team_abbreviation="NYK",
+                game_date="2026-12-07",
+                pts=47,
+                reb=3,
+                ast=4,
+                stl=0,
+                blk=0,
+                fg3m=1,
+                ftm=2,
+                season=2027,
+            ),
+        )
+        self.assertEqual(result.decision, "FLAG")
+        self.assertEqual(counted.scans, 1)
+        chosen = result.selection.chosen
+        assert chosen is not None
+        self.assertIn("at least 5 team games", chosen.phrase)
+
 
 class DuckDBHistoryTests(unittest.TestCase):
     def test_live_line_reads_a_duckdb_file(self) -> None:

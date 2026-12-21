@@ -176,6 +176,22 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(mark_stale("2016-01-02", "2026-01-02"))
         self.assertFalse(mark_stale("2016-01-03", "2026-01-02"))
 
+    def test_equal_return_count_keeps_the_shorter_absence(self) -> None:
+        def returned(gap: int) -> ScoredCombo:
+            fact = return_fact(47, gap)
+            assert fact is not None
+            return ScoredCombo(
+                facts=(fact,),
+                phrase=fact.label,
+                prior_games=1,
+                prior_players=1,
+            )
+
+        selection = select_combo([returned(10), returned(5)], max_prior=25)
+        assert selection.chosen is not None
+        self.assertIn("at least 5 team games", selection.chosen.phrase)
+        self.assertEqual(len(selection.dominated), 1)
+
     def test_return_facts_include_the_shorter_gaps(self) -> None:
         gaps = [fact.missed_games for fact in return_facts(47, 7)]
         self.assertEqual(gaps, [5, 6, 7])

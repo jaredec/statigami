@@ -285,6 +285,7 @@ def check_line(
             same_day=same_day,
             scope=None,
         )
+    return_cache: dict[int, list[dict[str, Any]]] = {}
     scored = tuple(
         _score_combo(
             connection,
@@ -294,6 +295,7 @@ def check_line(
             include_same_day=include_same_day,
             same_day_tips=same_day_tips,
             earlier_ids=earlier_ids,
+            return_cache=return_cache,
         )
         for combo in combinations(facts, max_parts=max_parts)
     )
@@ -368,6 +370,7 @@ def _score_combo(
     include_same_day: bool,
     same_day_tips: Mapping[str, str] | None,
     earlier_ids: Sequence[str] = (),
+    return_cache: dict[int, list[dict[str, Any]]] | None = None,
 ) -> ScoredCombo:
     scope = scope_for(_columns_used(combo), min_season=min_season)
     kinds = {fact.kind for fact in combo}
@@ -377,7 +380,7 @@ def _score_combo(
         )
     if "return" in kinds and kinds <= _SIMPLE | {"return"}:
         return _score_return_combo(
-            connection, combo, line, scope, earlier_ids
+            connection, combo, line, scope, earlier_ids, return_cache
         )
     if len(combo) == 1:
         return _score_special(
@@ -452,10 +455,11 @@ def _score_return_combo(
     line: PlayerLine,
     scope: Scope,
     earlier_ids: Sequence[str],
+    return_cache: dict[int, list[dict[str, Any]]] | None = None,
 ) -> ScoredCombo:
     absence = next(fact for fact in combo if fact.kind == "return")
     others = tuple(fact for fact in combo if fact.kind != "return")
-    rows = _return_rows(connection, absence.threshold, line, earlier_ids)
+    rows = _return_rows(connection, absence.threshold, line, earlier_ids, return_cache)
     matched = []
     for row in rows:
         if int(row["missed"]) < absence.missed_games:
@@ -622,11 +626,7 @@ def _earlier_same_day_ids(
         game_id = row.get("game_id")
         if game_id is None:
             continue
-        if (
-            line.game_id
-            and str(game_id) == line.game_id
-            and (line.player_id is None or int(row["player_id"]) == int(line.player_id))
-        ):
+        if line.game_id and str(game_id) == line.game_id:
             continue
         tip = None
         stored = row.get("tip_time")
@@ -1298,13 +1298,20 @@ def _same_day_plan(
 
 
 def _return_rows(
-    connection: Any, point_floor: int, line: PlayerLine, earlier_ids: Sequence[str]
+    connection: Any,
+    point_floor: int,
+    line: PlayerLine,
+    earlier_ids: Sequence[str],
+    cache: dict[int, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Earlier same-team returns and how many team games sat in the gap.
 
     Every box-score column that exists is selected, so a return paired with
     turnovers or minutes can see the real value. A missing value stays missing.
+    One point floor is scanned once per check; shorter gaps filter that list.
     """
+    if cache is not None and point_floor in cache:
+        return cache[point_floor]
     names = column_names(connection)
     detail = [
         column
@@ -1375,7 +1382,10 @@ def _return_rows(
         GROUP BY g.player_id, g.player_name, g.game_id, g.game_date, g.season,
                  {grouped}
     """
-    return _mapping_rows(connection.execute(sql, (*date_params, point_floor)))
+    rows = _mapping_rows(connection.execute(sql, (*date_params, point_floor)))
+    if cache is not None:
+        cache[point_floor] = rows
+    return rows
 
 
 def _as_dict(row: Any) -> dict[str, Any] | None:
