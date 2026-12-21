@@ -1,0 +1,751 @@
+"""Scan whole nights of NBA games and list the lines worth a post.
+
+    python -m statigami scan --db PATH --days 14
+    python -m statigami scan --db PATH --from 2026-12-07 --to 2026-12-20
+    python -m statigami scan --db PATH --live boxscore.json
+
+Speed comes from two choices. The history is read into memory once, and the
+context of every past game (streaks, missed games, five-game totals, teammates,
+game highs) is worked out once. After that a claim is a lookup, not a query.
+
+Claims come from the line being checked. Each is one short idea, or at most
+three stats, and each extra stat has to make the line much rarer. The history
+decides how rare a claim is. Nothing here posts.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from statigami.db import open_history, require_games
+
+STATS = (
+    "min", "pts", "reb", "ast", "stl", "blk", "fg3m", "fgm", "fga", "ftm",
+    "fta", "oreb", "tov", "plus_minus",
+)
+TEXT = (
+    "player_id", "player_name", "team_abbreviation", "game_id", "game_date",
+    "season", "season_type", "matchup",
+)
+BIG5 = ("pts", "reb", "ast", "stl", "blk")
+
+# Ending year of the first season where a count of each stat can be trusted.
+# 1984 is 1983-84. Before that, many box scores are missing the stat, and some
+# sources store a zero instead of a blank.
+COMPLETE_SINCE = {
+    "pts": 1947, "ftm": 1947, "fgm": 1947, "fg3m": 1980,
+    "reb": 1984, "ast": 1984, "stl": 1984, "blk": 1984, "tov": 1984,
+    "fga": 1984, "fta": 1984, "oreb": 1984, "min": 1984, "missed": 1984,
+    "plus_minus": 1997, "team": 1997,
+}
+
+# A claim is rare when at most this many earlier games match it.
+MAX_EARLIER = {1: 40, 2: 20, 3: 6}
+MAX_STREAKS = 20
+MAX_TEAM = 20
+# An extra stat must cut the count to a third, or it is only decoration.
+GAIN = 3
+
+STREAKS: dict[str, tuple[str, float, str]] = {
+    "25-point games": ("pts", 25, "pts"),
+    "30-point games": ("pts", 30, "pts"),
+    "35-point games": ("pts", 35, "pts"),
+    "40-point games": ("pts", 40, "pts"),
+    "double-doubles": ("tens", 2, "stl"),
+    "triple-doubles": ("tens", 3, "stl"),
+    "games with 5+ threes": ("fg3m", 5, "fg3m"),
+    "games with 10+ assists": ("ast", 10, "ast"),
+    "games with 15+ rebounds": ("reb", 15, "reb"),
+    "games with 3+ blocks": ("blk", 3, "blk"),
+    "games with 3+ steals": ("stl", 3, "stl"),
+}
+# stat, plural noun, floor worth looking at, rounding step
+LAST_FIVE = (
+    ("pts", "points", 170, 5), ("reb", "rebounds", 85, 1), ("ast", "assists", 65, 1),
+    ("fg3m", "threes", 32, 1), ("blk", "blocks", 24, 1), ("stl", "steals", 19, 1),
+)
+
+
+# stat, noun, floor. A career high is only worth saying when the number is big.
+CAREER = (
+    ("pts", "points", 40), ("reb", "rebounds", 20), ("ast", "assists", 16),
+    ("fg3m", "threes", 9), ("stl", "steals", 7), ("blk", "blocks", 8),
+)
+CAREER_GAMES = 82
+
+
+@dataclass(frozen=True)
+class Claim:
+    kind: str
+    text: str
+    conditions: tuple[tuple[str, str, float], ...]
+    parts: int = 1
+    # True when a later play can undo it, such as zero turnovers.
+    final_only: bool = False
+
+
+@dataclass
+class Flag:
+    game_date: str
+    who: str
+    team: str
+    matchup: str
+    line: str
+    kind: str
+    claim: str
+    earlier: int
+    since: str
+    last_who: str | None
+    last_date: str | None
+    score: float
+    check_url: str | None = None
+    last_url: str | None = None
+    older: str | None = None
+    also: list[str] = field(default_factory=list)
+
+    def sentence(self) -> str:
+        if self.kind == "career high":
+            return f"his previous best was {self.last_who} on {self.last_date}"
+        if self.earlier == 0:
+            text = f"no earlier case in this database {self.since}"
+        else:
+            times = "earlier case" if self.earlier == 1 else "earlier cases"
+            text = f"{self.earlier} {times} {self.since}, last by {self.last_who} on {self.last_date}"
+        if self.older:
+            text += f" (but {self.older} did it before then, when the records have gaps)"
+        return text
+
+
+def season_label(end_year: int) -> str:
+    return f"{end_year - 1}-{end_year % 100:02d}"
+
+
+def bref_url(matchup: Any, game_date: str, season: int) -> str | None:
+    """Basketball-Reference page for a hand check. Built from the team codes, never fetched."""
+    if not isinstance(matchup, str) or season < 1997:
+        return None
+    for mark in (" @ ", " vs. "):
+        if mark in matchup:
+            own, other = matchup.split(mark)
+            home = (other if mark == " @ " else own).strip()
+            break
+    else:
+        return None
+    if home == "CHA" and season >= 2015:
+        home = "CHO"
+    home = {"BKN": "BRK", "PHX": "PHO"}.get(home, home)
+    return f"https://www.basketball-reference.com/boxscores/{game_date.replace('-', '')}0{home}.html"
+
+
+def read_games(path: str | Path) -> pd.DataFrame:
+    """Read player_games from SQLite or DuckDB into one tidy frame."""
+    connection = open_history(path)
+    try:
+        require_games(connection)
+        sql = f"SELECT {', '.join((*TEXT, *STATS))} FROM player_games"
+        if getattr(connection, "is_duckdb", False):
+            frame = connection.raw.execute(sql).df()
+        else:
+            frame = pd.read_sql_query(sql, connection)
+    finally:
+        connection.close()
+    return frame
+
+
+def tidy(frame: pd.DataFrame) -> pd.DataFrame:
+    """Same types whatever the source. A missing stat stays missing, never zero."""
+    out = pd.DataFrame(index=frame.index)
+    out["player_id"] = pd.to_numeric(frame["player_id"], errors="coerce")
+    out["game_date"] = frame["game_date"].astype(str).str.slice(0, 10)
+    for name in ("player_name", "team_abbreviation", "game_id", "matchup"):
+        out[name] = frame[name].astype(object).where(frame[name].notna(), None)
+    kind = frame["season_type"].astype(str).str.lower().str.replace(" ", "-", regex=False)
+    out["regular"] = kind.str.startswith("regular")
+    out["season"] = pd.to_numeric(frame["season"], errors="coerce")
+    for name in STATS:
+        source = frame[name] if name in frame else pd.Series(np.nan, index=frame.index)
+        out[name] = pd.to_numeric(source, errors="coerce").astype("float32")
+    keep = out["player_id"].notna() & out["season"].notna() & ~kind.str.contains("all-star|allstar|pre-?season")
+    out = out[keep]
+    out["player_id"] = out["player_id"].astype("int64")
+    out["season"] = out["season"].astype("int32")
+    # NaN >= 10 is False, so a missing stat never counts toward a double-double.
+    out["tens"] = (out[list(BIG5)] >= 10).sum(axis=1).astype("float32")
+    out["triple"] = (out[["pts", "reb", "ast"]] >= 10).all(axis=1).astype("float32")
+    out["fg_miss"] = out["fga"] - out["fgm"]
+    out["ft_miss"] = out["fta"] - out["ftm"]
+    out["fg_pct"] = (out["fgm"] / out["fga"].where(out["fga"] > 0)).astype("float32")
+    return out
+
+
+class History:
+    """Every past game in memory, with its context worked out once."""
+
+    def __init__(self, frame: pd.DataFrame) -> None:
+        games = tidy(frame).drop_duplicates(["player_id", "game_id"])
+        games = games.sort_values(["game_date", "game_id", "player_id"], kind="stable").reset_index(drop=True)
+        self.games = games
+        self.dates = games["game_date"].to_numpy().astype("U10")
+        self.seasons = games["season"].to_numpy()
+        self.players = games["player_id"].to_numpy()
+        self.names = games["player_name"].to_numpy()
+        self.regular = games["regular"].to_numpy()
+        self.first_season = int(self.seasons.min())
+        self.values: dict[str, np.ndarray] = {
+            name: games[name].to_numpy()
+            for name in (*STATS, "tens", "triple", "fg_miss", "ft_miss", "fg_pct")
+        }
+        self.rows_of = games.groupby("player_id").indices
+        self._team_dates()
+        self._absences()
+        self._streaks()
+        self._last_five()
+        self.values["leads_all"] = leads_all(games)
+        self.teams = team_table(games)
+        self._matches: dict[tuple, np.ndarray] = {}
+        self._season_start = {
+            int(year): int(np.argmax(self.seasons >= year)) for year in np.unique(self.seasons)
+        }
+
+    # Context for every past game, all at once.
+    def _team_dates(self) -> None:
+        regular = self.games[self.games["regular"]]
+        pairs = regular[["team_abbreviation", "season", "game_date"]].drop_duplicates()
+        self.team_dates = {
+            key: np.sort(part.to_numpy().astype("U10"))
+            for key, part in pairs.groupby(["team_abbreviation", "season"])["game_date"]
+        }
+
+    def _absences(self) -> None:
+        regular = self.games.loc[self.games["regular"], ["player_id", "team_abbreviation", "season", "game_date"]]
+        order = regular.drop_duplicates(["team_abbreviation", "season", "game_date"]).copy()
+        order["number"] = order.groupby(["team_abbreviation", "season"]).cumcount()
+        merged = regular.merge(
+            order.drop(columns="player_id"), on=["team_abbreviation", "season", "game_date"], how="left"
+        )
+        merged.index = regular.index
+        group = merged.groupby("player_id")
+        same = (group["team_abbreviation"].shift() == merged["team_abbreviation"]) & (
+            group["season"].shift() == merged["season"]
+        )
+        missed = np.zeros(len(self.games), dtype="float32")
+        missed[merged.index] = np.where(same, merged["number"] - group["number"].shift() - 1, 0)
+        self.values["missed"] = missed
+
+    def _streaks(self) -> None:
+        regular = self.games[self.games["regular"]]
+        keys = [regular["player_id"], regular["season"]]
+        self.streaks: dict[str, np.ndarray] = {}
+        for name, (stat, floor, _scope) in STREAKS.items():
+            hit = regular[stat] >= floor
+            block = (~hit).groupby(keys).cumsum()
+            full = np.zeros(len(self.games), dtype="int32")
+            full[regular.index] = hit.astype("int32").groupby([*keys, block]).cumsum().to_numpy()
+            self.streaks[name] = full
+
+    def _last_five(self) -> None:
+        regular = self.games[self.games["regular"]]
+        for stat, *_rest in LAST_FIVE:
+            rolled = regular.groupby(["player_id", "season"])[stat].rolling(5).sum()
+            full = np.full(len(self.games), np.nan, dtype="float32")
+            full[rolled.index.get_level_values(-1)] = rolled.to_numpy()
+            self.values[f"five_{stat}"] = full
+
+    # Lookups.
+    def cut(self, day: str) -> int:
+        """Rows strictly before this date. Same-day games never count."""
+        return int(np.searchsorted(self.dates, day))
+
+    def since(self, stats: set[str]) -> int:
+        return max(self.first_season, *(COMPLETE_SINCE[stat] for stat in stats))
+
+    def matches(self, conditions: tuple[tuple[str, str, float], ...]) -> np.ndarray:
+        key = tuple(sorted(conditions))
+        if key not in self._matches:
+            mask: np.ndarray | None = None
+            for name, op, value in key:
+                column = self.values[name]
+                test = column >= value if op == ">=" else column <= value
+                mask = test if mask is None else mask & test
+            self._matches[key] = np.flatnonzero(mask)
+        return self._matches[key]
+
+    def earlier(self, found: np.ndarray, since: int, cut: int) -> tuple[np.ndarray, int | None]:
+        """Matches inside the trusted window, and the latest one before it."""
+        found = found[: np.searchsorted(found, cut)]
+        start = np.searchsorted(self.seasons, since)
+        split = np.searchsorted(found, start)
+        return found[split:], int(found[split - 1]) if split else None
+
+
+def leads_all(games: pd.DataFrame) -> np.ndarray:
+    """1 when a player had the outright game high in all five main stats."""
+    alone = np.ones(len(games), dtype=bool)
+    for stat in BIG5:
+        high = games.groupby("game_id")[stat].transform("max")
+        top = games[stat] == high
+        shared = top.groupby(games["game_id"]).transform("sum") > 1
+        alone &= (top & ~shared & (high > 0)).to_numpy()
+    return alone.astype("float32")
+
+
+def team_table(games: pd.DataFrame) -> pd.DataFrame:
+    """One row per team per game: the best few players, totals, and margin."""
+    keys = ["game_id", "team_abbreviation"]
+    base = games.groupby(keys, sort=False).agg(
+        game_date=("game_date", "first"), season=("season", "first"),
+        matchup=("matchup", "first"), score=("pts", "sum"), threes=("fg3m", "sum"),
+        players=("player_id", "size"),
+    )
+    for stat, depth in (("pts", 3), ("reb", 2), ("ast", 2), ("blk", 2), ("tens", 2)):
+        ranked = games[[*keys, stat, "player_name"]].sort_values(stat, ascending=False, kind="stable")
+        ranked = ranked[ranked[stat].notna()]
+        place = ranked.groupby(keys, sort=False).cumcount()
+        for rank in range(depth):
+            part = ranked[place == rank].set_index(keys)
+            base[f"{stat}{rank + 1}"] = part[stat]
+            base[f"{stat}{rank + 1}_name"] = part["player_name"]
+    base = base.reset_index()
+    total = base.groupby("game_id")["score"].transform("sum")
+    pair = base.groupby("game_id")["score"].transform("size") == 2
+    base["margin"] = np.where(pair, 2 * base["score"] - total, np.nan)
+    base["duo"] = base["pts1"] + base["pts2"]
+    return base.sort_values(["game_date", "game_id"], kind="stable").reset_index(drop=True)
+
+
+def floor_to(value: float, step: int) -> int:
+    return int(value // step * step)
+
+
+def line_context(history: History, row: Any, cut: int) -> dict[str, Any]:
+    """The same context as history has, for one new line."""
+    known = history.rows_of.get(row.player_id, np.empty(0, dtype=int))
+    known = known[: np.searchsorted(known, cut)]
+    context: dict[str, Any] = {"missed": 0.0, "streaks": {}, "before": known}
+    if not row.regular:
+        return context
+    known = known[(history.seasons[known] == row.season) & history.regular[known]]
+    last = int(known[-1]) if len(known) else None
+    for name, (stat, floor, _scope) in STREAKS.items():
+        hit = getattr(row, stat) >= floor
+        context["streaks"][name] = (1 + (int(history.streaks[name][last]) if last is not None else 0)) if hit else 0
+    if last is not None and history.games["team_abbreviation"].iat[last] == row.team_abbreviation:
+        dates = history.team_dates.get((row.team_abbreviation, row.season), np.empty(0, dtype="U10"))
+        context["missed"] = float(
+            np.searchsorted(dates, row.game_date) - np.searchsorted(dates, history.dates[last], side="right")
+        )
+    if len(known) >= 4:
+        for stat, *_rest in LAST_FIVE:
+            context[f"five_{stat}"] = float(history.values[stat][known[-4:]].sum() + getattr(row, stat))
+    return context
+
+
+def pieces(row: Any) -> dict[str, tuple[tuple[str, str, float], str, bool]]:
+    """Single stats on this line worth combining: condition, words, final only."""
+    found: dict[str, tuple[tuple[str, str, float], str, bool]] = {}
+
+    def add(name: str, stat: str, op: str, value: float, words: str, final: bool = False) -> None:
+        found[name] = ((stat, op, float(value)), words, final)
+
+    if row.pts >= 30:
+        add("pts", "pts", ">=", floor_to(row.pts, 5), f"{floor_to(row.pts, 5)}+ points")
+    if row.reb >= 12:
+        value = floor_to(row.reb, 5)
+        add("reb", "reb", ">=", value, f"{value}+ rebounds")
+    if row.ast >= 10:
+        value = floor_to(row.ast, 5)
+        add("ast", "ast", ">=", value, f"{value}+ assists")
+    for stat, noun, floor in (
+        ("stl", "steals", 5), ("blk", "blocks", 5), ("fg3m", "threes", 7),
+        ("ftm", "free throws", 16), ("oreb", "offensive rebounds", 10), ("tov", "turnovers", 9),
+    ):
+        value = getattr(row, stat)
+        if value >= floor:
+            add(stat, stat, ">=", value, f"{int(value)}+ {noun}")
+    if row.triple:
+        add("triple", "triple", ">=", 1, "a triple-double")
+    if row.tov == 0 and (row.ast >= 10 or row.pts >= 40):
+        add("no_tov", "tov", "<=", 0, "0 turnovers", True)
+    return found
+
+
+def stat_scope(name: str) -> set[str]:
+    return {
+        "tens": {"stl", "blk"}, "triple": {"reb", "ast"}, "fg_miss": {"fga"}, "ft_miss": {"fta"},
+        "fg_pct": {"fga"}, "leads_all": {"stl", "blk"},
+    }.get(name, {name.removeprefix("five_")})
+
+
+def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
+    claims: list[Claim] = []
+
+    def one(kind: str, text: str, *conditions: tuple[str, str, float], final: bool = False) -> None:
+        claims.append(Claim(kind, text, tuple(conditions), 1, final))
+
+    found = pieces(row)
+    for size in (1, 2, 3):
+        for names in itertools.combinations(found, size):
+            if "triple" in names and names != ("triple",):
+                # A triple-double already says 10 rebounds and 10 assists.
+                if any(found[n][0][2] <= 10 for n in names if n in {"reb", "ast"}):
+                    continue
+            claims.append(
+                Claim(
+                    "stat line", join([found[n][1] for n in names]),
+                    tuple(found[n][0] for n in names), size, any(found[n][2] for n in names),
+                )
+            )
+    if row.tens >= 4:
+        one("stat line", "a quadruple-double", ("tens", ">=", 4))
+    if min(getattr(row, stat) for stat in BIG5) >= 5:
+        five = tuple((stat, ">=", 5.0) for stat in BIG5)
+        one("stat line", "a five-by-five", *five)
+        if row.pts >= 20:
+            points = floor_to(row.pts, 10)
+            one("stat line", f"a {points}-point five-by-five", ("pts", ">=", points), *five[1:])
+    if row.fga >= 20 and row.fg_pct >= 0.6:
+        one("shooting", f"60%+ shooting on {int(row.fga)}+ shots", ("fga", ">=", row.fga), ("fg_pct", ">=", 0.6), final=True)
+    if row.fga >= 10 and row.fg_miss == 0:
+        one("shooting", f"perfect shooting on {int(row.fga)}+ shots", ("fga", ">=", row.fga), ("fg_miss", "<=", 0), final=True)
+    if row.fta >= 16 and row.ft_miss == 0:
+        one("shooting", f"perfect free throws on {int(row.fta)}+ attempts", ("fta", ">=", row.fta), ("ft_miss", "<=", 0), final=True)
+    if row.fga >= 11 and row.fgm == 0:
+        one("low number", f"0 made shots on {int(row.fga)}+ tries", ("fga", ">=", row.fga), ("fgm", "<=", 0), final=True)
+    if row.fga >= 16 and 0 < row.fgm <= 2:
+        one("low number", f"{int(row.fgm)} or fewer made shots on {int(row.fga)}+ tries", ("fga", ">=", row.fga), ("fgm", "<=", row.fgm), final=True)
+    if row.fta >= 6 and row.ftm == 0:
+        one("low number", f"0 made free throws on {int(row.fta)}+ tries", ("fta", ">=", row.fta), ("ftm", "<=", 0), final=True)
+    if row.pts == 0 and row.min >= 38:
+        one("low number", f"0 points in {int(row.min)}+ minutes", ("min", ">=", row.min), ("pts", "<=", 0), final=True)
+    if row.pts >= 25 and row.min <= 20:
+        points = floor_to(row.pts, 5)
+        one("stat line", f"{points}+ points in 20 minutes or less", ("pts", ">=", points), ("min", "<=", 20), final=True)
+    if row.plus_minus >= 45 or row.plus_minus <= -45:
+        op, words = (">=", "or better") if row.plus_minus > 0 else ("<=", "or worse")
+        one("plus-minus", f"a plus-minus of {int(row.plus_minus):+d} {words}", ("plus_minus", op, row.plus_minus), final=True)
+    if context["missed"] >= 5 and row.pts >= 25:
+        games = next(step for step in (20, 9, 5) if context["missed"] >= step)
+        points = floor_to(row.pts, 5)
+        one("return", f"{points}+ points in the first game back after missing {games}+ team games", ("missed", ">=", games), ("pts", ">=", points))
+    if getattr(row, "leads_all", 0):
+        one("game high", "led everyone in points, rebounds, assists, steals and blocks", ("leads_all", ">=", 1), final=True)
+    for stat, noun, floor, step in LAST_FIVE:
+        value = context.get(f"five_{stat}", math.nan)
+        if value >= floor:
+            value = floor_to(value, step)
+            one("last five games", f"{value}+ {noun} over five games", (f"five_{stat}", ">=", value))
+    return claims
+
+
+def join(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def years_since(day: str, then: str | None) -> float:
+    if then is None:
+        return 0.0
+    return (date.fromisoformat(day) - date.fromisoformat(then)).days / 365.25
+
+
+def interest(earlier: int, parts: int, day: str, last: str | None) -> float:
+    """Higher is better: rare first, then long ago, minus a price for each extra stat."""
+    value = -math.log2(earlier + 1) - 1.5 * (parts - 1)
+    return value + (3.0 if earlier == 0 else min(years_since(day, last), 20) / 10)
+
+
+def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> list[Flag]:
+    context = line_context(history, row, cut)
+    kept: dict[frozenset, int] = {}
+    flags: list[Flag] = []
+
+    def flag(kind: str, text: str, inside: np.ndarray, older: int | None, since: int, parts: int) -> None:
+        last = int(inside[-1]) if len(inside) else None
+        last_date = str(history.dates[last]) if last is not None else None
+        note = None
+        if last is None and older is not None:
+            note = f"{history.names[older]} on {history.dates[older]}"
+        flags.append(
+            Flag(
+                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), kind, text,
+                len(inside), f"since {season_label(since)}",
+                None if last is None else history.names[last], last_date,
+                interest(len(inside), parts, row.game_date, last_date),
+                bref_url(row.matchup, row.game_date, row.season),
+                None if last is None else bref_url(history.games["matchup"].iat[last], last_date, int(history.seasons[last])),
+                note,
+            )
+        )
+
+    for claim in line_claims(row, context):
+        since = history.since(set().union(*(stat_scope(name) for name, _op, _value in claim.conditions)))
+        inside, older = history.earlier(history.matches(claim.conditions), since, cut)
+        count = len(inside)
+        kept[frozenset(claim.conditions)] = count
+        if count > MAX_EARLIER[claim.parts] or (claim.final_only and not final):
+            continue
+        if claim.kind == "stat line" and claim.parts > 1:
+            simpler = min(
+                kept[frozenset(part)]
+                for size in range(1, claim.parts)
+                for part in itertools.combinations(claim.conditions, size)
+                if frozenset(part) in kept
+            )
+            if count * GAIN > simpler or simpler < GAIN:
+                continue
+        flag(claim.kind, claim.text, inside, older, since, claim.parts)
+        # On a tie, lead with what people notice first.
+        used = {name for name, _op, _value in claim.conditions}
+        flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
+    flags.extend(career_highs(history, row, context["before"]))
+    for name, length in context["streaks"].items():
+        if length < 3:
+            continue
+        since = history.since({STREAKS[name][2]})
+        inside, older = history.earlier(np.flatnonzero(history.streaks[name] == length), since, cut)
+        if len(inside) > MAX_STREAKS:
+            continue
+        # Say it the night it becomes rare and every fifth game after, not nightly.
+        shorter, _ = history.earlier(np.flatnonzero(history.streaks[name] == length - 1), since, cut)
+        if length % 5 and len(shorter) - 1 <= MAX_STREAKS:
+            continue
+        flag("streak", f"{length} straight {name} in one season", inside, older, since, 1)
+    return flags
+
+
+def career_highs(history: History, row: Any, before: np.ndarray) -> list[Flag]:
+    if len(before) < CAREER_GAMES:
+        return []
+    if history.first_season > 1947 and history.seasons[before[0]] == history.first_season:
+        return []  # His career may have started before this file does.
+    flags = []
+    for stat, noun, floor in CAREER:
+        value = getattr(row, stat)
+        past = history.values[stat][before]
+        if not value >= floor or np.isnan(past).all():
+            continue
+        best = np.nanmax(past)
+        if value <= best:
+            continue
+        where = int(before[np.flatnonzero(past == best)[-1]])
+        then = str(history.dates[where])
+        flags.append(
+            Flag(
+                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row),
+                "career high", f"career-high {int(value)} {noun}", 0, "in his career",
+                f"{int(best)} {noun}", then, -4.0, bref_url(row.matchup, row.game_date, row.season),
+                bref_url(history.games["matchup"].iat[where], then, int(history.seasons[where])),
+            )
+        )
+    return flags
+
+
+def box_line(row: Any) -> str:
+    def show(value: float) -> str:
+        return "?" if value != value else str(int(value))
+
+    return (
+        f"{show(row.pts)} pts, {show(row.reb)} reb, {show(row.ast)} ast, {show(row.stl)} stl, "
+        f"{show(row.blk)} blk, {show(row.fgm)}-{show(row.fga)} FG, {show(row.tov)} TO"
+    )
+
+
+def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool = True) -> list[Flag]:
+    """Teammates in the same game, and the team result."""
+    past = history.teams[history.teams["game_date"] < day]
+    flags: list[Flag] = []
+    for team in tonight.itertuples():
+        tests: list[tuple[str, str, tuple[tuple[str, str, float], ...], str, str, bool]] = []
+
+        def add(kind: str, text: str, tests_: tuple, who: str, scope: str, only_final: bool = False) -> None:
+            tests.append((kind, text, tests_, who, scope, only_final))
+
+        def names(stat: str, count: int) -> str:
+            return join([str(getattr(team, f"{stat}{rank + 1}_name")) for rank in range(count)])
+
+        if team.pts2 >= 35:
+            value = floor_to(team.pts2, 5)
+            add("teammates", f"two teammates with {value}+ points each", (("pts2", ">=", value),), names("pts", 2), "pts")
+        if team.duo >= 80:
+            value = floor_to(team.duo, 5)
+            add("teammates", f"two teammates combining for {value}+ points", (("duo", ">=", value),), names("pts", 2), "pts")
+        if team.pts3 >= 25:
+            value = floor_to(team.pts3, 5)
+            add("teammates", f"three teammates with {value}+ points each", (("pts3", ">=", value),), names("pts", 3), "pts")
+        for stat, noun, floor in (("reb", "rebounds", 18), ("ast", "assists", 13), ("blk", "blocks", 6)):
+            value = getattr(team, f"{stat}2")
+            if value >= floor:
+                add("teammates", f"two teammates with {int(value)}+ {noun} each", ((f"{stat}2", ">=", value),), names(stat, 2), stat)
+        if team.tens2 >= 3:
+            add("teammates", "two teammates with triple-doubles", (("tens2", ">=", 3),), names("tens", 2), "stl")
+        if team.score >= 145:
+            add("team", f"a team scoring {int(team.score)}+ points", (("score", ">=", team.score),), team.team_abbreviation, "team")
+        if team.threes >= 24:
+            add("team", f"a team making {int(team.threes)}+ threes", (("threes", ">=", team.threes),), team.team_abbreviation, "team")
+        if team.margin >= 45:
+            add("team", f"a win by {int(team.margin)}+ points", (("margin", ">=", team.margin),), team.team_abbreviation, "team", True)
+        if team.score <= 75:
+            add("team", f"a team held to {int(team.score)} points or fewer", (("score", "<=", team.score),), team.team_abbreviation, "team", True)
+        for kind, text, conditions, who, scope, only_final in tests:
+            if only_final and not final:
+                continue
+            if kind == "team" and team.players < 7:
+                continue  # A half-loaded game is not a record low.
+            since = history.since({scope})
+            mask = past["season"] >= since
+            if scope == "team":
+                mask &= past["players"] >= 7
+            for name, op, value in conditions:
+                mask &= past[name] >= value if op == ">=" else past[name] <= value
+            old = past[mask]
+            if len(old) > MAX_TEAM:
+                continue
+            last = old.iloc[-1] if len(old) else None
+            last_who = None
+            if last is not None:
+                if kind == "team":
+                    last_who = str(last["team_abbreviation"])
+                else:
+                    stem = "pts" if conditions[0][0] == "duo" else conditions[0][0][:-1]
+                    count = 3 if conditions[0][0] == "pts3" else 2
+                    last_who = join([str(last[f"{stem}{rank + 1}_name"]) for rank in range(count)])
+            last_date = None if last is None else str(last["game_date"])
+            flags.append(
+                Flag(
+                    day, who, team.team_abbreviation, team.matchup, f"{team.team_abbreviation} {int(team.score)}",
+                    kind, text, len(old), f"since {season_label(since)}", last_who, last_date,
+                    interest(len(old), 1, day, last_date), bref_url(team.matchup, day, int(team.season)),
+                    None if last is None else bref_url(last["matchup"], last_date, int(last["season"])),
+                )
+            )
+    return flags
+
+
+def rank(flags: list[Flag], top: int) -> list[Flag]:
+    """Best claim per player or group, the next two as extras, best stories first."""
+    best: dict[tuple[str, str], Flag] = {}
+    for item in sorted(flags, key=lambda flag: (-flag.score, flag.who, flag.claim)):
+        key = (item.team, item.who)
+        if key not in best:
+            best[key] = item
+        elif len(best[key].also) < 2 and item.kind != best[key].kind:
+            best[key].also.append(f"{item.claim}: {item.sentence()}")
+    return sorted(best.values(), key=lambda flag: (-flag.score, flag.who))[:top]
+
+
+def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> list[Flag]:
+    """All flags for one date. ``games`` is a tidy frame of that date's lines."""
+    if games.empty:
+        return []
+    day = str(games["game_date"].iloc[0])
+    cut = history.cut(day)
+    games = games.copy()
+    games["leads_all"] = leads_all(games)
+    flags: list[Flag] = []
+    for row in games.itertuples():
+        flags.extend(scan_line(history, row, cut, final=final))
+    flags.extend(scan_teams(history, team_table(games), day, final=final))
+    return flags
+
+
+def scan_range(history: History, start: str, end: str, *, top: int = 5) -> dict[str, list[Flag]]:
+    days = [str(day) for day in np.unique(history.dates) if start <= day <= end]
+    return {
+        day: rank(scan_games(history, history.games[history.dates == day]), top) for day in days
+    }
+
+
+def season_of(day: str) -> int:
+    """Season files are named by the ending year. October starts the next one."""
+    when = date.fromisoformat(day)
+    return when.year + 1 if when.month >= 9 else when.year
+
+
+def live_games(payload: dict[str, Any]) -> tuple[pd.DataFrame, bool]:
+    """Turn one NBA live box score into tidy lines. Returns the lines and whether it is final."""
+    game = payload["game"]
+    day = str(game.get("gameEt") or game["gameTimeUTC"])[:10]
+    teams = (game["awayTeam"], game["homeTeam"])
+    rows = []
+    for team, other, mark in ((*teams, "@"), (*teams[::-1], "vs.")):
+        for player in team["players"]:
+            if str(player.get("played")) != "1":
+                continue
+            stats = player["statistics"]
+            clock = str(stats.get("minutes") or "PT0M")
+            rows.append({
+                "player_id": player["personId"], "player_name": player["name"],
+                "team_abbreviation": team["teamTricode"], "game_id": game["gameId"], "game_date": day,
+                "season": season_of(day), "season_type": "regular-season",
+                "matchup": f"{team['teamTricode']} {mark} {other['teamTricode']}",
+                "min": minutes(clock), "pts": stats.get("points"), "reb": stats.get("reboundsTotal"),
+                "ast": stats.get("assists"), "stl": stats.get("steals"), "blk": stats.get("blocks"),
+                "fg3m": stats.get("threePointersMade"), "fgm": stats.get("fieldGoalsMade"),
+                "fga": stats.get("fieldGoalsAttempted"), "ftm": stats.get("freeThrowsMade"),
+                "fta": stats.get("freeThrowsAttempted"), "oreb": stats.get("reboundsOffensive"),
+                "tov": stats.get("turnovers"), "plus_minus": stats.get("plusMinusPoints"),
+            })
+    frame = pd.DataFrame(rows, columns=[*TEXT, *STATS])
+    return tidy(frame), int(game.get("gameStatus", 0)) == 3
+
+
+def minutes(clock: str) -> float:
+    """PT34M12.00S is 34 minutes."""
+    whole, _, rest = clock.removeprefix("PT").partition("M")
+    return round(float(whole or 0) + float(rest.rstrip("S") or 0) / 60)
+
+
+def format_flags(by_day: dict[str, list[Flag]], lines: dict[str, int] | None = None) -> str:
+    out: list[str] = []
+    for day, flags in by_day.items():
+        size = f" ({lines[day]} player lines)" if lines else ""
+        if not flags:
+            out.append(f"{day}{size}: nothing worth a post")
+            continue
+        out.append(f"{day}{size}")
+        for item in flags:
+            out.append(f"  {item.who} ({item.matchup}): {item.claim}")
+            out.append(f"      {item.line}")
+            out.append(f"      {item.sentence()}")
+            for extra in item.also:
+                out.append(f"      also: {extra}")
+            if item.check_url:
+                out.append(f"      check: {item.check_url}")
+            if item.last_url:
+                out.append(f"      last:  {item.last_url}")
+    return "\n".join(out)
+
+
+def run(
+    db: Path, *, start: str | None, end: str | None, days: int, top: int,
+    live: list[Path] | None = None, as_json: bool = False,
+) -> str:
+    history = History(read_games(db))
+    if live:
+        by_day: dict[str, list[Flag]] = {}
+        for path in live:
+            games, final = live_games(json.loads(path.read_text(encoding="utf-8")))
+            by_day[path.stem] = rank(scan_games(history, games, final=final), top)
+        lines = None
+    else:
+        last = str(history.dates[-1])
+        end = end or last
+        start = start or str(date.fromisoformat(end) - timedelta(days=days - 1))
+        by_day = scan_range(history, start, end, top=top)
+        lines = {day: int((history.dates == day).sum()) for day in by_day}
+    if as_json:
+        return json.dumps(
+            {day: [{**item.__dict__, "sentence": item.sentence()} for item in flags] for day, flags in by_day.items()},
+            indent=2, ensure_ascii=False,
+        )
+    total = sum(len(flags) for flags in by_day.values())
+    span = f"History: {len(history.games):,} player-games, {history.dates[0]} to {history.dates[-1]}."
+    return format_flags(by_day, lines) + f"\n\n{total} flags. {span}\nCheck each one by hand before posting."

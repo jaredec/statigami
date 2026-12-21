@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+from statigami.db import create_schema
+from statigami.scan import History, live_games, rank, read_games, run, scan_games, scan_range, tidy
+
+BASE = {
+    "player_id": 1, "player_name": "Player 1", "team_abbreviation": "BOS", "season": 2015,
+    "season_type": "regular-season", "matchup": "BOS vs. NYK", "min": 30, "pts": 12, "reb": 4,
+    "ast": 3, "stl": 1, "blk": 0, "fg3m": 1, "fgm": 5, "fga": 11, "ftm": 1, "fta": 2, "oreb": 1,
+    "tov": 2, "plus_minus": 0,
+}
+
+
+def game(day: str, **changes: object) -> dict[str, object]:
+    row = {**BASE, "game_date": day, **changes}
+    row.setdefault("game_id", f"g-{day}-{row['team_abbreviation']}")
+    return row
+
+
+def history(*rows: dict[str, object]) -> History:
+    return History(pd.DataFrame(rows))
+
+
+def flags(past: History, *rows: dict[str, object], final: bool = True):
+    return scan_games(past, tidy(pd.DataFrame(rows)), final=final)
+
+
+def find(found, words: str):
+    return next((item for item in found if words in item.claim), None)
+
+
+class ScanTests(unittest.TestCase):
+    def test_counts_only_earlier_dates_and_names_the_last_one(self) -> None:
+        past = history(
+            game("2015-01-01", player_id=2, player_name="First", blk=12),
+            game("2015-01-05", player_id=3, player_name="Second", blk=11),
+            game("2015-01-09", player_id=4, player_name="Same Day", blk=14),
+        )
+        item = find(flags(past, game("2015-01-09", blk=11)), "11+ blocks")
+        self.assertEqual((item.earlier, item.last_who, item.last_date), (2, "Second", "2015-01-05"))
+
+    def test_common_line_is_skipped(self) -> None:
+        past = history(*(game(f"2014-{m:02d}-{d:02d}", player_id=2, pts=33) for m in (1, 2) for d in range(1, 29)))
+        self.assertEqual(flags(past, game("2015-01-01", pts=33)), [])
+
+    def test_missing_stat_is_not_zero(self) -> None:
+        past = history(game("2014-01-01", player_id=2, player_name="Blank", pts=50, ast=12, tov=None))
+        line = game("2015-01-01", pts=50, ast=12, tov=0)
+        self.assertEqual(find(flags(past, line), "0 turnovers").earlier, 0)
+        blank = game("2015-01-01", pts=50, ast=12, tov=None, stl=None)
+        self.assertIsNone(find(flags(past, blank), "0 turnovers"))
+
+    def test_old_gappy_seasons_do_not_count_but_are_mentioned(self) -> None:
+        past = history(game("1978-01-01", season=1978, player_id=2, player_name="Old Timer", blk=12))
+        item = find(flags(past, game("2015-01-01", blk=12)), "12+ blocks")
+        self.assertEqual((item.earlier, item.since), (0, "since 1983-84"))
+        self.assertIn("Old Timer on 1978-01-01", item.sentence())
+
+    def test_return_from_missed_games(self) -> None:
+        team = [game(f"2015-01-{d:02d}", player_id=9, player_name="Teammate") for d in range(1, 13)]
+        past = history(game("2015-01-01"), *team)
+        self.assertIsNotNone(find(flags(past, game("2015-01-13", pts=41)), "after missing 9+ team games"))
+        traded = game("2015-01-13", pts=41, team_abbreviation="NYK")
+        self.assertIsNone(find(flags(past, traded), "after missing"))
+
+    def test_streak_is_said_once_then_every_fifth_game(self) -> None:
+        def past(length: int) -> History:
+            other = [
+                game(f"2014-{m:02d}-{d:02d}", season=2014, player_id=100 + m, pts=36 if d <= 3 else 10)
+                for m in range(1, 13) for d in range(1, 5)
+            ] * 1
+            more = [
+                game(f"2013-{m:02d}-{d:02d}", season=2013, player_id=200 + m, pts=36 if d <= 3 else 10)
+                for m in range(1, 13) for d in range(1, 5)
+            ]
+            return history(*other, *more, *(game(f"2015-01-{d:02d}", pts=36) for d in range(1, length)))
+
+        def said(length: int) -> bool:
+            return find(flags(past(length), game("2015-01-20", pts=36)), f"{length} straight 35-point") is not None
+
+        self.assertEqual([said(n) for n in (3, 4, 5, 6, 10)], [False, True, True, False, True])
+
+    def test_streaks_do_not_cross_seasons(self) -> None:
+        past = history(*(game(f"2014-04-{d:02d}", season=2014, pts=45) for d in range(1, 9)))
+        self.assertIsNone(find(flags(past, game("2014-11-01", pts=45)), "straight"))
+
+    def test_undoable_claims_wait_for_the_final(self) -> None:
+        past = history(game("2014-01-01", player_id=2))
+        cold = game("2015-01-01", fgm=0, fga=14, pts=3, ftm=3, fg3m=0)
+        self.assertIsNone(find(flags(past, cold, final=False), "0 made shots"))
+        self.assertIsNotNone(find(flags(past, cold), "0 made shots"))
+        big = game("2015-01-01", blk=12)
+        self.assertIsNotNone(find(flags(past, big, final=False), "12+ blocks"))
+
+    def test_teammates(self) -> None:
+        past = history(
+            game("2014-01-01", player_id=5, player_name="A", pts=44, game_id="x"),
+            game("2014-01-01", player_id=6, player_name="B", pts=41, game_id="x"),
+        )
+        found = flags(
+            past, game("2015-01-01", pts=43, player_name="C"), game("2015-01-01", player_id=2, player_name="D", pts=42)
+        )
+        item = find(found, "two teammates with 40+ points each")
+        self.assertEqual((item.who, item.earlier, item.last_who), ("C and D", 1, "A and B"))
+
+    def test_leading_every_category_needs_no_ties(self) -> None:
+        past = history(game("2014-01-01", player_id=2))
+        star = game("2015-01-01", pts=30, reb=12, ast=11, stl=4, blk=3)
+        other = game("2015-01-01", player_id=3, team_abbreviation="NYK", game_id=star["game_id"], stl=3)
+        self.assertIsNotNone(find(flags(past, star, other), "led everyone"))
+        self.assertIsNone(find(flags(past, star, {**other, "stl": 4}), "led everyone"))
+
+    def test_an_extra_stat_has_to_earn_its_place(self) -> None:
+        past = history(*(game(f"2014-01-{d:02d}", player_id=2, blk=12, ast=10) for d in range(1, 6)))
+        found = flags(past, game("2015-01-01", blk=12, ast=10))
+        self.assertIsNotNone(find(found, "12+ blocks"))
+        self.assertIsNone(find(found, "10+ assists and 12+ blocks"))
+
+    def test_one_flag_per_player_and_a_nightly_cap(self) -> None:
+        past = history(game("2014-01-01", player_id=2))
+        found = flags(past, *(game("2015-01-01", player_id=i, player_name=f"P{i}", blk=12, stl=8) for i in range(20, 29)))
+        top = rank(found, 5)
+        self.assertEqual(len(top), 5)
+        self.assertEqual(len({item.who for item in top}), 5)
+
+    def test_reads_a_database_file(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "games.sqlite"
+        raw = sqlite3.connect(path)
+        create_schema(raw)
+        rows = [game("2014-01-01", player_id=2), game("2015-01-01", blk=13)]
+        for row in rows:
+            raw.execute(f"INSERT INTO player_games ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        raw.commit()
+        raw.close()
+        self.assertIn("13+ blocks", run(path, start="2015-01-01", end="2015-01-02", days=1, top=5))
+        by_day = scan_range(History(read_games(path)), "2014-01-01", "2015-12-31")
+        self.assertEqual(list(by_day), ["2014-01-01", "2015-01-01"])
+
+    def test_reads_a_live_box_score(self) -> None:
+        stats = {"minutes": "PT34M40.00S", "points": 20, "reboundsTotal": 5, "blocks": 12, "steals": None}
+        team = {"teamTricode": "BOS", "players": [
+            {"personId": 1, "name": "Live", "played": "1", "statistics": stats},
+            {"personId": 2, "name": "Bench", "played": "0", "statistics": {}},
+        ]}
+        box = {"game": {
+            "gameId": "live", "gameEt": "2026-12-21T19:00:00-05:00", "gameStatus": 2,
+            "awayTeam": team, "homeTeam": {"teamTricode": "NYK", "players": []},
+        }}
+        games, final = live_games(box)
+        self.assertFalse(final)
+        self.assertEqual((len(games), int(games["min"].iloc[0]), int(games["season"].iloc[0])), (1, 35, 2027))
+        self.assertTrue(games["stl"].isna().all())
+        found = scan_games(history(game("2014-01-01", player_id=2)), games, final=final)
+        self.assertIsNotNone(find(found, "12+ blocks"))
+
+
+if __name__ == "__main__":
+    unittest.main()

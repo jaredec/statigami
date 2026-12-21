@@ -93,6 +93,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     sample.set_defaults(func=_cmd_sample)
 
+    scan = sub.add_parser("scan", help="Scan whole nights of games and list lines worth a post")
+    _add_db(scan)
+    scan.add_argument("--from", dest="start", help="First date, YYYY-MM-DD")
+    scan.add_argument("--to", dest="end", help="Last date, YYYY-MM-DD (default: newest game in the database)")
+    scan.add_argument("--days", type=int, default=14, help="Days to scan when --from is not given (default: 14)")
+    scan.add_argument("--top", type=int, default=5, help="Most flags to show per night (default: 5)")
+    scan.add_argument("--live", type=Path, nargs="+", help="NBA live box score JSON files to scan instead of dates")
+    scan.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
+    scan.set_defaults(func=_cmd_scan)
+
     args = parser.parse_args(argv)
     try:
         return args.func(args)
@@ -158,6 +168,18 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(format_json(result))
     else:
         print(format_text(result))
+    return 0
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    from statigami.scan import run
+
+    print(
+        run(
+            args.db, start=args.start, end=args.end, days=args.days, top=args.top,
+            live=args.live, as_json=args.as_json,
+        )
+    )
     return 0
 
 

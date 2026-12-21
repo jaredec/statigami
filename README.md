@@ -6,6 +6,34 @@ The database is the only authority for a claim like "first since." A later step 
 
 This repository loads a SQLite history and checks one line. It can also read a DuckDB history of the same shape and decide FLAG or SKIP for one live line. It does not watch live games, and it does not post anywhere.
 
+## Scan real games
+
+```bash
+pip install -r requirements.txt
+python -m statigami scan --db /path/to/nba_history.duckdb --days 14
+```
+
+That checks every player line from the last 14 days in the database and prints the ones worth a post, at most five a night. It takes well under a minute. Other ways to run it:
+
+```bash
+python -m statigami scan --db PATH --from 2026-12-07 --to 2026-12-20
+python -m statigami scan --db PATH --live boxscore.json    # NBA live box score files
+python -m statigami scan --db PATH --days 14 --json
+```
+
+`scan` looks at single games (high and low numbers, shooting, turnovers), streaks, five-game totals, the first game back after missed games, teammates, game highs, career highs, and team results. It does not cover age, draft position, halves, or clutch plays.
+
+Rules it follows:
+
+- Only games on earlier dates count. A missing stat is never read as zero.
+- Rebounds, assists, steals, blocks, turnovers, and attempts count from 1983-84, threes from 1979-80, points from the start of the file. An older match is mentioned, not counted.
+- A claim that a later play could undo, such as zero turnovers, waits for the final.
+- A streak is flagged when it first becomes rare, then every fifth game.
+
+Each flag prints Basketball-Reference links to check by hand. `scan` never fetches those pages, and it never posts. The limits are constants at the top of `statigami/scan.py`.
+
+`check`, described below, is the older one-line checker. It is much slower on a big history.
+
 ## How a line is judged
 
 Listing interesting stat combinations by hand does not scale. A big scoring night can show up with blocks, with threes, with a triple-double, or with some mix nobody wrote down ahead of time.
@@ -113,6 +141,7 @@ statigami/load_history.py  download the CSVs and fill SQLite
 statigami/notable.py       thresholds, combinations, and the "simple to say" rule
 statigami/coverage.py      which seasons each stat can support
 statigami/rarity.py        database counts, scope, and the live FLAG/SKIP decision
+statigami/scan.py          fast scan of whole nights
 statigami/sample.py        the sample note
 statigami/db.py            SQLite schema and DuckDB reader
 tests/                     unit tests, no network and no bulk data
