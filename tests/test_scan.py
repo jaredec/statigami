@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -144,6 +145,15 @@ class ScanTests(unittest.TestCase):
         item = find(flags(history(game("2010-01-01", season=2010)), game("2015-01-01", pts=82)), "80+ points")
         self.assertNotIn("history", item.wording)
 
+    def test_a_huge_game_beats_a_season_average(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        mine = [game(f"2015-01-{d:02d}", pts=38, ast=12, reb=11) for d in range(1, 10)]
+        past = history(start, *mine)
+        top = rank(flags(past, game("2015-01-10", pts=56, reb=16, ast=15, ftm=22, fta=23)), 5)[0]
+        self.assertEqual(top.claim, "55+ points, 15+ rebounds and 15+ assists")
+        self.assertTrue(top.pick)
+        self.assertIn("run", top.also_families)
+
     def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
         start = game("1946-11-01", season=1947, player_id=90)
         wilt = game("1968-01-01", season=1968, player_id=13, player_name="Wilt", pts=53, ast=14, tov=0)
@@ -178,6 +188,8 @@ class ScanTests(unittest.TestCase):
         raw.commit()
         raw.close()
         self.assertIn("13+ blocks", run(path, start="2015-01-01", end="2015-01-02", days=1, top=5))
+        printed = json.loads(run(path, start="2015-01-01", end="2015-01-02", days=1, top=5, as_json=True))
+        self.assertIn("13+ blocks", printed["2015-01-01"][0]["claim"])
         by_day = scan_range(History(read_games(path)), "2014-01-01", "2015-12-31")
         self.assertEqual(list(by_day), ["2014-01-01", "2015-01-01"])
 

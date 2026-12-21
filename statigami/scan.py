@@ -128,6 +128,8 @@ class Flag:
     check_first: str | None = None
     pick: bool = False
     also: list[str] = field(default_factory=list)
+    # Families told by the "also" lines, so they count as told too.
+    also_families: list[str] = field(default_factory=list)
 
     @property
     def family(self) -> str:
@@ -273,6 +275,7 @@ class History:
         self._season_start = {
             int(year): int(np.argmax(self.seasons >= year)) for year in np.unique(self.seasons)
         }
+        self.franchise = franchises(games)
         self.stretches = Stretches(self)
 
     # Context for every past game, all at once.
@@ -388,6 +391,33 @@ def win_column(games: pd.DataFrame, teams: pd.DataFrame) -> np.ndarray:
     keys = pd.MultiIndex.from_frame(games[["game_id", "team_abbreviation"]])
     values = margin.reindex(keys).to_numpy()
     return np.where(np.isnan(values), np.nan, values > 0).astype("float32")
+
+
+def franchises(games: pd.DataFrame) -> dict[tuple[str, int], str]:
+    """One name per franchise, so a move or a new abbreviation is not a new team.
+
+    When one team code disappears and a new one shows up the next season with
+    much of the same roster, it is the same franchise (Cincinnati to Kansas City,
+    Seattle to Oklahoma City, or two sources spelling Phoenix differently).
+    """
+    rosters: dict[int, dict[str, set[int]]] = {}
+    for (season, team), players in games.groupby(["season", "team_abbreviation"])["player_id"]:
+        rosters.setdefault(int(season), {})[str(team)] = set(players)
+    names: dict[tuple[str, int], str] = {}
+    before: dict[str, set[int]] = {}
+    last = 0
+    for season in sorted(rosters):
+        now = rosters[season]
+        gone = {team: players for team, players in before.items() if team not in now}
+        for team, players in now.items():
+            if team in before:
+                names[team, season] = names[team, last]
+                continue
+            old = max(gone, key=lambda code: len(gone[code] & players), default=None)
+            same = old is not None and len(gone[old] & players) >= 4
+            names[team, season] = names[old, last] if same else f"{team}-{season}"
+        before, last = now, season
+    return names
 
 
 PAIR_STATS = ("pts", "reb", "ast", "fg3m", "ftm")
@@ -555,6 +585,10 @@ def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
                     tuple(found[n][0] for n in names), size, any(found[n][2] for n in names),
                 )
             )
+    if row.pts >= 40 and row.reb >= 10 and row.ast >= 10:
+        # The line people quote, even when two of the three stats would be just as rare.
+        marks = tuple((stat, ">=", float(floor_to(getattr(row, stat), 5))) for stat in ("pts", "reb", "ast"))
+        one("stat line", join([f"{int(v)}+ {n}" for (_s, _o, v), n in zip(marks, ("points", "rebounds", "assists"))]), *marks)
     if row.tens >= 4:
         one("stat line", "a quadruple-double", ("tens", ">=", 4))
     if min(getattr(row, stat) for stat in BIG5) >= 5:
@@ -647,6 +681,12 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         # On a tie, lead with what people notice first.
         used = {name for name, _op, _value in claim.conditions}
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
+        if {"pts", "reb", "ast"} <= used:
+            flags[-1].score += 0.6
+        # A huge night beats a season average.
+        if used & {"pts", "fgm", "fg_pct", "triple"}:
+            size = float(np.nansum([row.pts, 0.7 * row.reb, row.ast]))
+            flags[-1].score += max(0.0, min(3.0, (size - 50) / 8))
     for name, length in context["streaks"].items():
         if length < 3:
             continue
@@ -677,7 +717,7 @@ def row_flag(
     if match is not None and history.players[match] != row.player_id:
         score += 1.5 * min(history.career_points.get(int(history.players[match]), 0) / 20000, 1)
     if kind in RUNS:
-        score += max(-1.0, min(1.0, (row.pts + 0.7 * row.reb + row.ast - 38) / 15)) if row.pts == row.pts else 0
+        score += float(max(-1.0, min(1.0, (row.pts + 0.7 * row.reb + row.ast - 38) / 15))) if row.pts == row.pts else 0
         score -= 0.4 * len(stats & {"stl", "blk"})
     flag = Flag(
         row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), kind, text,
@@ -794,9 +834,10 @@ def rank(flags: list[Flag], top: int) -> list[Flag]:
             best[key] = item
         elif len(best[key].also) < 2 and item.kind != best[key].kind:
             best[key].also.append(f"{item.claim}: {item.sentence()}")
+            best[key].also_families.append(item.family)
     ranked = sorted(best.values(), key=lambda flag: (-flag.score, flag.who))[:top]
     for item in ranked[:POST_PER_NIGHT]:
-        item.pick = item.score >= POST_SCORE
+        item.pick = bool(item.score >= POST_SCORE)
     return ranked
 
 
@@ -818,7 +859,8 @@ class Memory:
 
     def remember(self, shown: list[Flag]) -> None:
         for item in shown:
-            self.told[item.who, item.family] = (item.game_date, item.score)
+            for family in (item.family, *item.also_families):
+                self.told[item.who, family] = (item.game_date, item.score)
 
 
 def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> list[Flag]:

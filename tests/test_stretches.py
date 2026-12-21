@@ -67,6 +67,12 @@ class StretchTests(unittest.TestCase):
         found = flags(history(*before, *mine), game("2015-01-10", team_abbreviation="NEW", fg3m=5, stl=3))
         self.assertEqual(find(found, "with a team").claim, "30+ steals and 50+ threes in his first 10 games with a team")
 
+    def test_a_team_that_moved_is_not_a_new_team(self) -> None:
+        roster = [row for p in range(1, 7) for row in run_of(p, f"P{p}", 2014, 3, team="SEA")]
+        moved = [row for p in range(1, 7) for row in run_of(p, f"P{p}", 2015, 9, team="OKC", fg3m=5, stl=3)]
+        found = flags(history(*roster, *moved), game("2015-01-10", team_abbreviation="OKC", fg3m=5, stl=3))
+        self.assertIsNone(find(found, "with a team"))
+
     def test_streak_of_several_marks(self) -> None:
         others = [row for p in range(10, 16) for row in run_of(p, f"P{p}", 2010, 3, pts=36, reb=6, ast=6)]
         mine = run_of(1, "Now", 2015, 3, pts=36, reb=6, ast=6)

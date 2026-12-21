@@ -133,7 +133,11 @@ class Stretches:
         order = rows[np.lexsort((rows, history.players[rows]))]
         self.order = order
         player, season = history.players[order], history.seasons[order]
-        team = history.games["team_abbreviation"].to_numpy()[order].astype(str)
+        codes = history.games["team_abbreviation"].to_numpy()
+        self.team_names = np.array(
+            [history.franchise.get((str(code), int(year)), str(code)) for code, year in zip(codes, history.seasons)], dtype=object
+        )
+        team = self.team_names[order].astype(str)
         base = np.column_stack([history.values[name][order] if name != "win" else history.wins[order] for name in STAT_NAMES]).astype("float64")
         index = np.arange(len(order))
 
@@ -232,8 +236,8 @@ class Stretches:
         known_debut = history.first_season <= 1947 or row.season > history.first_season
         if debut and known_debut and MIN_START <= len(log) <= MAX_START:
             sweep("rookie start", self.rookies, ROOKIE, 0, _average_words("career"), len(log))
-        teams = history.games["team_abbreviation"].to_numpy()[past]
-        other = np.flatnonzero(teams != row.team_abbreviation)
+        mine = history.franchise.get((str(row.team_abbreviation), int(row.season)), str(row.team_abbreviation))
+        other = np.flatnonzero(self.team_names[past] != mine)
         joined = int(other[-1]) + 1 if len(other) else 0
         if joined and MIN_START <= len(log) - joined <= MAX_START and (len(log) - joined) % 5 == 0:
             sweep("new team", self.new_teams, NEW_TEAM, joined, _new_team_words, len(log) - joined)
