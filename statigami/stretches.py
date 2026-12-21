@@ -31,6 +31,7 @@ SPANS = (3, 5, 10)
 MAX_PLAYERS = 2
 MIN_START = 10
 MAX_START = 60
+ROUND = frozenset({10, 20, 25, 30, 50})
 MAX_NEW_TEAM = 25  # Past that, nobody thinks of him as new.
 
 
@@ -231,13 +232,13 @@ class Stretches:
             if len(log) - opened >= size:
                 sweep("last few games", self.spans[size], SPAN, len(log) - size, _total_words, None)
         number = len(log) - opened
-        if MIN_START <= number <= MAX_START:
+        if number in ROUND:
             sweep("season start", self.starts, START, opened, _average_words("season"), number)
         debut = len(past) == 0 or history.seasons[past[0]] == row.season
         known_debut = history.first_season <= 1947 or row.season > history.first_season
-        if debut and known_debut and MIN_START <= len(log) <= MAX_START:
+        if debut and known_debut and len(log) in ROUND:
             sweep("rookie start", self.rookies, ROOKIE, 0, _average_words("career"), len(log))
-        mine = history.franchise.get((str(row.team_abbreviation), int(row.season)), str(row.team_abbreviation))
+        mine = history.team_name(row.team_abbreviation, row.season)
         other = np.flatnonzero(self.team_names[past] != mine)
         joined = int(other[-1]) + 1 if len(other) else 0
         if joined and MIN_START <= len(log) - joined <= MAX_NEW_TEAM and (len(log) - joined) % 5 == 0:
@@ -261,8 +262,8 @@ class Stretches:
                     average[STAT_NAMES.index(name)] >= shape.star.get(name, np.inf) for name in names
                 ):
                     continue
-                if size == 3 and "pts" not in names:
-                    continue  # Three games is short enough for flukes.
+                if not worth_saying(names, kind, size):
+                    continue
                 wanted = {}
                 for name in names:
                     column = STAT_NAMES.index(name)
@@ -321,6 +322,17 @@ class Stretches:
             if best is None or score > best[0]:
                 best = (score, item)
         return [best[1]] if best else []
+
+
+def worth_saying(names: tuple[str, ...], kind: str, size: int) -> bool:
+    """Rare is not enough. The mix has to be one a fan would care about."""
+    core = "pts" in names or {"reb", "ast"} <= set(names)
+    extras = len(set(names) & {"stl", "blk", "fg3m"})
+    if kind == "new team":
+        return True  # Totals with a new team are read as "look what they got."
+    if kind == "last few games" and size == 3 and "pts" not in names:
+        return False
+    return core and extras <= 1
 
 
 def _join(words: list[str]) -> str:

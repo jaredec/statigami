@@ -202,8 +202,36 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(memory.fresh([item("2015-01-10", 1.1)])), 1)
 
     def test_first_since_last_month_is_dropped(self) -> None:
-        past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12) for d in (1, 2, 3)))
-        self.assertEqual(rank(flags(past, game("2015-01-01", blk=12)), 5), [])
+        past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12, reb=1) for d in range(2, 12)))
+        self.assertEqual([i.claim for i in rank(flags(past, game("2015-01-01", blk=12, reb=1, stl=0)), 5)], [])
+
+    def test_rare_but_recent_says_how_rare(self) -> None:
+        past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12) for d in (2, 3)))
+        item = find(flags(past, game("2015-01-01", blk=12)), "12 blocks")
+        self.assertEqual(item.wording, "only the 3rd time since 2014-15, last by P3 on December 3, 2014")
+
+    def test_scoring_on_few_shots(self) -> None:
+        past = history(game("1999-11-19", season=2000, player_id=34, player_name="Shaq", pts=41, fga=13, fgm=12))
+        item = find(flags(past, game("2015-01-01", pts=40, fga=13, fgm=11)), "points on 13 shots or fewer")
+        self.assertEqual(item.last_who, "Shaq")
+
+    def test_biggest_win_in_team_history(self) -> None:
+        def night(day: str, year: int, mine: int) -> list[dict]:
+            return [
+                game(day, season=year, game_id=day, player_id=p + (100 if team == "NYK" else 0), team_abbreviation=team,
+                     pts=mine if team == "BOS" else 12)
+                for team in ("BOS", "NYK") for p in range(8)
+            ]
+
+        import datetime
+        first = datetime.date(2010, 11, 1)
+        old = [row for n in range(850) for row in night(str(first + datetime.timedelta(days=n)), 2011 + n // 365, 13)]
+        self.assertIsNotNone(find(flags(history(*old), *night("2014-01-01", 2014, 18)), "biggest win in BOS games since 2010-11"))
+        past = history(game("1946-11-01", season=1947, player_id=500, team_abbreviation="XXX"), *old)
+        item = find(flags(past, *night("2014-01-01", 2014, 18)), "biggest win in BOS history")
+        self.assertEqual(item.claim, "the biggest win in BOS history, by 48")
+        self.assertIsNotNone(item.check_first)
+        self.assertIsNone(find(flags(past, *night("2014-01-01", 2014, 13)), "biggest win"))
 
     def test_reads_a_database_file(self) -> None:
         folder = tempfile.TemporaryDirectory()

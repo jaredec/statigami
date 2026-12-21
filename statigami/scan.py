@@ -64,10 +64,19 @@ FIRST_TRACKED = {
     "plus_minus": ("plus-minus", "1996-97"),
 }
 RUNS = frozenset({"last few games", "season start", "rookie start", "new team", "streak", "last five games"})
+STARTS = frozenset({"season start", "rookie start", "new team"})
+START_REPEAT_DAYS = 60
+# An average or a running total from a start is only a story when it is this rare:
+# nobody in this many years, at a round number of games.
+START_YEARS = 20
 # The same kind of flag on the same player waits this long, unless it is clearly better.
 REPEAT_DAYS = 7
 # "First since" someone last month is not a story, unless only one has ever done it.
 STALE_DAYS = 365
+STALE_BUT_RARE = 8
+# A long gap makes a less rare line a story again.
+DROUGHT_YEARS = 4
+DROUGHT_EARLIER = 40
 CLEARLY_BETTER = 1.0
 BAD_NIGHT = 3.0
 # Averages and totals from the start of a season are slower stories than one night.
@@ -144,6 +153,8 @@ class Flag:
     @property
     def family(self) -> str:
         """Flags in one family tell the same story, so they should not repeat nightly."""
+        if self.kind in STARTS:
+            return "start"
         if self.kind in RUNS:
             return "run"
         return self.kind if self.kind == "teammates" else f"{self.kind}:{','.join(self.stats)}"
@@ -154,6 +165,11 @@ class Flag:
 
     def sentence(self) -> str:
         return f"{self.wording} ({self.count()})"
+
+
+def ordinal(number: int) -> str:
+    tail_word = "th" if 10 <= number % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{tail_word}"
 
 
 def long_date(day: str) -> str:
@@ -174,6 +190,9 @@ def describe(
         own = "they" if flag.kind in {"team", "teammates"} else "he"
         reach = "to reach that " if flag.kind in {"last few games", "new team"} else ""
         flag.wording = f"first {reach}since {own + ' did it' if who == flag.who else who} on {long_date(day)}"
+        days = (date.fromisoformat(flag.game_date) - date.fromisoformat(day)).days
+        if last is not None and flag.earlier >= 2 and days < STALE_DAYS:
+            flag.wording = f"only the {ordinal(flag.earlier + 1)} time {flag.since}, last by {who} on {long_date(day)}"
         if last is None:
             flag.check_first = (
                 f"that match is from before {season_label(since)}, when box scores have gaps. "
@@ -287,6 +306,9 @@ class History:
             int(year): int(np.argmax(self.seasons >= year)) for year in np.unique(self.seasons)
         }
         self.franchise = franchises(games)
+        self.teams["franchise"] = [
+            self.team_name(code, season) for code, season in zip(self.teams["team_abbreviation"], self.teams["season"])
+        ]
         self.stretches = Stretches(self)
 
     # Context for every past game, all at once.
@@ -334,6 +356,14 @@ class History:
             self.values[f"five_{stat}"] = full
 
     # Lookups.
+    def team_name(self, code: Any, season: int) -> str:
+        """The franchise behind a team code. A brand-new season uses the code's latest one."""
+        known = self.franchise.get((str(code), int(season)))
+        if known is None:
+            years = [year for name, year in self.franchise if name == str(code) and year < season]
+            known = self.franchise[str(code), max(years)] if years else str(code)
+        return known
+
     def cut(self, day: str) -> int:
         """Rows strictly before this date. Same-day games never count."""
         return int(np.searchsorted(self.dates, day))
@@ -574,11 +604,19 @@ def pieces(row: Any) -> dict[str, tuple[tuple[str, str, float], str, bool]]:
         add("ast", "ast", ">=", value, f"{value}+ assists")
     for stat, noun, floor in (
         ("stl", "steals", 5), ("blk", "blocks", 5), ("fg3m", "threes", 7),
-        ("ftm", "free throws", 16), ("oreb", "offensive rebounds", 10), ("tov", "turnovers", 9),
+        ("ftm", "free throws", 16), ("oreb", "offensive rebounds", 10), ("tov", "turnovers", 8),
     ):
         value = getattr(row, stat)
         if value >= floor:
             add(stat, stat, ">=", value, f"{int(value)}+ {noun}")
+    if row.stl >= 6 or row.blk >= 7:
+        # Around a big defensive night, ordinary scoring and passing are part of the story.
+        if 20 <= row.pts < 30:
+            add("pts", "pts", ">=", floor_to(row.pts, 5), f"{floor_to(row.pts, 5)}+ points")
+        if 5 <= row.ast < 10:
+            add("ast", "ast", ">=", row.ast, f"{int(row.ast)}+ assists")
+    order = ("pts", "reb", "ast")
+    found = dict(sorted(found.items(), key=lambda pair: order.index(pair[0]) if pair[0] in order else len(order)))
     if row.triple:
         add("triple", "triple", ">=", 1, "a triple-double")
     if row.tov == 0 and (row.ast >= 10 or row.pts >= 40):
@@ -626,14 +664,17 @@ def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
             one("stat line", f"a {points}-point five-by-five", ("pts", ">=", points), *five[1:])
     if row.fga >= 20 and row.fg_pct >= 0.6:
         one("shooting", f"60%+ shooting on {int(row.fga)}+ shots", ("fga", ">=", row.fga), ("fg_pct", ">=", 0.6), final=True)
+    if row.pts >= 35 and 0 < row.fga <= 16:
+        points = floor_to(row.pts, 5)
+        one("shooting", f"{points}+ points on {int(row.fga)} shots or fewer", ("pts", ">=", points), ("fga", "<=", row.fga), final=True)
     if row.fga >= 10 and row.fg_miss == 0:
         one("shooting", f"perfect shooting on {int(row.fga)}+ shots", ("fga", ">=", row.fga), ("fg_miss", "<=", 0), final=True)
     if row.fta >= 16 and row.ft_miss == 0:
         one("shooting", f"perfect free throws on {int(row.fta)}+ attempts", ("fta", ">=", row.fta), ("ft_miss", "<=", 0), final=True)
-    if row.fga >= 11 and row.fgm == 0:
+    if row.fga >= 10 and row.fgm == 0:
         one("low number", f"0 made shots on {int(row.fga)}+ tries", ("fga", ">=", row.fga), ("fgm", "<=", 0), final=True)
-    if row.fga >= 16 and 0 < row.fgm <= 2:
-        one("low number", f"{int(row.fgm)} or fewer made shots on {int(row.fga)}+ tries", ("fga", ">=", row.fga), ("fgm", "<=", row.fgm), final=True)
+    if (row.fga >= 11 and row.fgm == 1) or (row.fga >= 15 and row.fgm == 2):
+        one("low number", f"{int(row.fgm)} made shot{'s' if row.fgm > 1 else ''} or fewer on {int(row.fga)}+ tries", ("fga", ">=", row.fga), ("fgm", "<=", row.fgm), final=True)
     if row.fta >= 6 and row.ftm == 0:
         one("low number", f"0 made free throws on {int(row.fta)}+ tries", ("fta", ">=", row.fta), ("ftm", "<=", 0), final=True)
     if row.pts == 0 and row.min >= 38:
@@ -694,11 +735,14 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         stats = set().union(*(stat_scope(name) for name, _op, _value in claim.conditions))
         since = history.since(stats)
         inside, older = history.earlier(history.matches(claim.conditions), since, cut)
-        if any(op == "<=" and name in {"tov", "min"} for name, op, _value in claim.conditions):
+        if any(op == "<=" and name in {"tov", "min", "fga"} for name, op, _value in claim.conditions):
             older = None  # Some old sources store a zero for a stat nobody kept.
         count = len(inside)
         kept[frozenset(claim.conditions)] = count
-        if count > MAX_EARLIER[claim.parts] or (claim.final_only and not final):
+        if claim.final_only and not final:
+            continue
+        drought = count and years_since(row.game_date, str(history.dates[inside[-1]])) >= DROUGHT_YEARS
+        if count > (DROUGHT_EARLIER if drought else MAX_EARLIER[claim.parts]):
             continue
         if claim.kind == "stat line" and claim.parts > 1:
             simpler = min(
@@ -726,7 +770,7 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         bad = claim.kind == "low number" or any(name == "tov" and op == ">=" for name, op, _v in claim.conditions)
         if bad or (claim.kind == "plus-minus" and row.plus_minus < 0):
             flags[-1].score += BAD_NIGHT + 1.5 * (claim.parts - 1)  # The pile-up is the point.
-        elif claim.parts == 2 and count > 10:
+        elif claim.parts == 2 and count > 10 and not drought:
             flags.pop()  # Two stats together should be rarer than this.
             continue
         # A huge night beats a season average.
@@ -824,6 +868,8 @@ def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool
             add("team", f"a win by {int(team.margin)}+ points", (("margin", ">=", team.margin),), team.team_abbreviation, "team", True)
         if team.score <= 75:
             add("team", f"a team held to {int(team.score)} points or fewer", (("score", "<=", team.score),), team.team_abbreviation, "team", True)
+        if final and team.players >= 7:
+            flags.extend(franchise_records(history, team, past, day))
         for kind, text, conditions, who, scope, only_final in tests:
             if kind == "team":
                 text = without_plus(text)
@@ -872,16 +918,64 @@ def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool
     return flags
 
 
+def contrived(item: Flag) -> bool:
+    """A pace stat somebody matched a few years ago is a stat nobody asked for."""
+    if item.kind not in STARTS:
+        return False
+    recent = item.last_date is not None and years_since(item.game_date, item.last_date) < START_YEARS
+    return recent or item.score < POST_SCORE
+
+
 def too_recent(item: Flag) -> bool:
-    if item.last_date is None or item.earlier < 2:
+    if item.last_date is None or item.earlier < 2 or (item.earlier <= STALE_BUT_RARE and item.kind not in RUNS):
         return False
     return (date.fromisoformat(item.game_date) - date.fromisoformat(item.last_date)).days < STALE_DAYS
+
+
+TEAM_MARKS = (
+    ("margin", 40, 1, "the biggest win in {team} {span}, by {value}"),
+    ("score", 145, 1, "the most points in {team} {span}, {value}"),
+    ("threes", 24, 1, "the most threes in {team} {span}, {value}"),
+    ("score", 72, -1, "the fewest points in {team} {span}, {value}"),
+)
+
+
+def franchise_records(history: History, team: Any, past: pd.DataFrame, day: str) -> list[Flag]:
+    """Best or worst ever for that team, following it through moves."""
+    marks = [
+        mark for mark in TEAM_MARKS
+        if getattr(team, mark[0]) == getattr(team, mark[0]) and getattr(team, mark[0]) * mark[2] >= mark[1] * mark[2]
+    ]
+    if not marks:
+        return []
+    own = past[past["franchise"] == history.team_name(team.team_abbreviation, team.season)]
+    own = own[own["players"] >= 7]
+    if len(own) < 800:
+        return []  # Ten seasons, so a young or half-loaded team does not set records nightly.
+    span = "history" if history.first_season <= 1947 else f"games since {season_label(history.first_season)}"
+    flags = []
+    for stat, _floor, sign, text in marks:
+        value = getattr(team, stat)
+        if not (own[stat].dropna() * sign < value * sign).all():
+            continue
+        flag = Flag(
+            day, team.team_abbreviation, team.team_abbreviation, team.matchup,
+            f"{team.team_abbreviation} {int(team.score)}, margin {margin_words(team.margin)}", "franchise record",
+            text.format(team=team.team_abbreviation, span=span, value=int(value)), 0, f"since {season_label(int(own['season'].min()))}",
+            None, None, 3.0, bref_url(team.matchup, day, int(team.season)),
+        )
+        best = own.loc[(own[stat] * sign).idxmax()]
+        flag.stats = (stat,)
+        flag.wording = f"old mark: {int(best[stat])} on {long_date(str(best['game_date']))}"
+        flag.check_first = "team records come from adding up player lines. Check the team's record book."
+        flags.append(flag)
+    return flags
 
 
 def rank(flags: list[Flag], top: int) -> list[Flag]:
     """Best claim per player or group, the next two as extras, best stories first."""
     best: dict[tuple[str, str], Flag] = {}
-    flags = [item for item in flags if not too_recent(item)]
+    flags = [item for item in flags if not too_recent(item) and not contrived(item)]
     for item in sorted(flags, key=lambda flag: (-flag.score, flag.who, flag.claim)):
         key = (item.team, item.who)
         if key not in best:
@@ -905,7 +999,7 @@ class Memory:
         kept = []
         for item in flags:
             day, score = self.told.get((item.who, item.family), ("", 0.0))
-            recent = day and (date.fromisoformat(item.game_date) - date.fromisoformat(day)).days < REPEAT_DAYS
+            recent = day and (date.fromisoformat(item.game_date) - date.fromisoformat(day)).days < (START_REPEAT_DAYS if item.family == "start" else REPEAT_DAYS)
             upgraded = item.score >= POST_SCORE > score  # A "maybe" never blocks a real one.
             if not recent or upgraded or item.score >= score + CLEARLY_BETTER:
                 kept.append(item)
@@ -942,8 +1036,8 @@ def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> 
 
 
 def scan_range(history: History, start: str, end: str, *, top: int = 5) -> dict[str, list[Flag]]:
-    """Flags for each night. The week before is scanned too, so repeats are caught on day one."""
-    warm = str(date.fromisoformat(start) - timedelta(days=REPEAT_DAYS))
+    """Flags for each night. The weeks before are scanned too, so repeats are caught on day one."""
+    warm = str(date.fromisoformat(start) - timedelta(days=START_REPEAT_DAYS))
     memory, nights = Memory(), {}
     for day in (str(day) for day in np.unique(history.dates) if warm <= day <= end):
         shown = rank(memory.fresh(scan_games(history, history.games[history.dates == day])), top)

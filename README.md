@@ -38,7 +38,10 @@ Rules it follows:
 - A claim that a later play could undo, such as zero turnovers, waits for the final.
 - Stretch claims count players, not games, so one player's hot month counts once.
 - A player's similar flag waits a week, unless the new one is clearly better.
-- "First since" someone within the last year is dropped, unless only one player has ever done it.
+- Season, rookie, and new-team starts only count at a round number of games, and only when nobody has done it in 20 years.
+- Multi-game totals need points, or rebounds and assists together, plus at most one other stat.
+- If the last match was within a year, it needs eight or fewer earlier cases, and it says "only the 5th time."
+- Team records (biggest win, most points, most threes, fewest points) come from adding up player lines, so they always ask for a check.
 
 How it words a claim:
 

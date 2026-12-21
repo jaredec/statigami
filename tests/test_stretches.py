@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from statigami.scan import rank
 from test_scan import find, flags, game, history
 
 
@@ -115,6 +116,20 @@ class StretchTests(unittest.TestCase):
         item = find(flags(history(*first_ever, *kareem, *mine), tonight), "first 10 games of a season")
         self.assertEqual(item.wording, "first since Old Great on January 10, 1972")
         self.assertIn("in between", item.check_first)
+
+    def test_contrived_averages_are_dropped(self) -> None:
+        recent = [*run_of(90, "First", 2005, 1), *run_of(2, "Recent", 2012, 10, pts=36)]
+        mine = run_of(1, "Now", 2015, 9, pts=36)
+        tonight = game("2015-01-10", pts=36, team_abbreviation="T1", player_name="Now")
+        shown = rank(flags(history(*recent, *mine), tonight), 5)
+        self.assertFalse(any("averaging" in item.claim for item in shown))
+        threes = run_of(1, "Now", 2015, 9, fg3m=6)
+        line = game("2015-01-10", fg3m=6, team_abbreviation="T1")
+        self.assertIsNone(find(flags(history(*threes), line), "averaging"))
+        # Eleven games is not a number anyone would pick.
+        mine = run_of(1, "Now", 2015, 10, pts=36)
+        odd = game("2015-01-11", pts=36, team_abbreviation="T1")
+        self.assertIsNone(find(flags(history(*mine), odd), "averaging"))
 
     def test_no_career_highs(self) -> None:
         mine = [row for month in (1, 2, 3, 4) for row in run_of(1, "Now", 2014, 28, month=month)]
