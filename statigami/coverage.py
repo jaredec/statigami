@@ -32,6 +32,16 @@ RELIABLE_SINCE: dict[str, int | None] = {
     "fg3m": 1980,
     "stl": 1984,
     "blk": 1984,
+    "fgm": None,
+    "fga": None,
+    "fta": None,
+    "tov": 1978,
+    "pf": None,
+    "plus_minus": 1997,
+    "oreb": 1974,
+    "dreb": 1974,
+    # Not a box-score column. A return counts team games present in this file.
+    "absence": None,
 }
 
 PATCHY_EARLY = frozenset({"reb", "ast", "min"})
@@ -113,8 +123,29 @@ def _stat_reason(column: str) -> str:
             return "Points are recorded across this database."
         if column == "ftm":
             return "Free throws are treated as recorded across this database."
+        if column in {"fgm", "fga"}:
+            return "Field goals are treated as recorded across this database."
+        if column == "fta":
+            return "Free-throw attempts are treated as recorded across this database."
+        if column == "absence":
+            return (
+                "An absence counts team games in this file, on the same team and in the same season, "
+                "between two appearances by that player."
+            )
         return f"{column} is treated as recorded across this database."
     season = format_season(since)
+    if column == "tov":
+        return (
+            f"Turnovers were not an official stat before {season}, "
+            "so this claim is scoped from that season."
+        )
+    if column == "plus_minus":
+        return f"Plus-minus in this file is scoped from {season}."
+    if column in {"oreb", "dreb"}:
+        noun = "Offensive rebounds" if column == "oreb" else "Defensive rebounds"
+        return (
+            f"{noun} are scoped from {season}, when the offensive and defensive split was recorded."
+        )
     if column in PATCHY_EARLY:
         noun = {"reb": "Rebounds", "ast": "Assists", "min": "Minutes"}[column]
         return (
@@ -130,6 +161,14 @@ def _stat_reason(column: str) -> str:
     return f"{column} is scoped from {season}."
 
 
+def _dedupe(parts: Sequence[str]) -> list[str]:
+    seen: list[str] = []
+    for part in parts:
+        if part not in seen:
+            seen.append(part)
+    return seen
+
+
 def _whole_file_note(columns: Sequence[str], min_season: int) -> str:
     solid = [_stat_reason(column) for column in columns if RELIABLE_SINCE[column] is None]
     guarded = [_stat_reason(column) for column in columns if RELIABLE_SINCE[column] is not None]
@@ -141,7 +180,7 @@ def _whole_file_note(columns: Sequence[str], min_season: int) -> str:
             + f" The file starts in {format_season(min_season)}, inside that coverage."
         )
     if solid:
-        parts.append(" ".join(solid))
+        parts.append(" ".join(_dedupe(solid)))
     if not parts:
         parts.append("This count uses the whole file.")
     parts.append("Missing values are not counted as zero. This count is not an NBA-history claim.")

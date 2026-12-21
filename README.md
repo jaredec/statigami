@@ -10,16 +10,18 @@ This repository loads a SQLite history and checks one line. It can also read a D
 
 Listing interesting stat combinations by hand does not scale. A big scoring night can show up with blocks, with threes, with a triple-double, or with some mix nobody wrote down ahead of time.
 
-The checker does this instead:
+The checker builds candidates from the line and from the player-game table, then asks the database which of them are rare. It does not keep a fixed list of famous combinations.
 
-1. Keep a stat only when it already clears a threshold for one game: 30/40/50 points, 15/20 rebounds, 15/20 assists, 5 or more steals, 5 or more blocks, 8 or more threes, 20 or more free throws. Steals, blocks, threes, and free throws step by one, because that is how they are said. Points, rebounds, and assists stay on round numbers, so an 81-point night is checked as 80 points.
-2. Also keep a named shape when the line is one: a triple-double, a quadruple-double, or a five-by-five (at least 5 points, rebounds, assists, steals, and blocks). A quadruple-double replaces the triple-double inside it.
-3. Enumerate combinations of those facts, up to three.
-4. Ask the database, for each combination, how many earlier player-games reached every threshold, how many distinct players that was, and the most recent earlier date.
-5. Drop combinations with more than 25 earlier games. That cutoff is `DEFAULT_MAX_PRIOR_GAMES` in `statigami/notable.py`.
-6. Keep an extra stat only when it makes the line substantially rarer than the shorter claim that would actually be said: it cuts that count to a third or less (and by at least 3), or the shorter claim has happened before and the longer one has not. A phrasing that was already refused does not block a rarer line. When two phrasings are equally rare, the shorter one wins.
+1. One game. For each counting stat on the line (points, rebounds, assists, steals, blocks, threes, free throws, field goals made and attempted, turnovers, fouls, minutes, plus-minus, offensive and defensive rebounds), keep the exact total and the round steps at or below it, once the total is high enough to say. A low total is a candidate when zero is the achievement: 0 turnovers, 0 fouls. Also keep a triple-double, quadruple-double, or five-by-five when the line is one.
+2. Shooting. At least 20 field-goal attempts and 50% (then 55, 60, and on up by 5), or at least 15 free-throw attempts and 85%. The attempt total is the number they took. 60.5% is said as 60%.
+3. Spans the table can see, when the line has a player id. Last 2, 3, 5, 6, or 10 games. Straight games that clear the same marks. A calendar month. The current game is included. Earlier windows are other players' rows in this file.
+4. A return. With a player id and a team, a gap of at least 5 same-team games in the same season, then a scoring line in the first game back. 47 points on the way back is said as 45.
+5. Teammates, when this game is already in the file. Two teammates clearing the same marks, their combined totals, and a player who alone led the game in several categories.
+6. Combinations of the single-game facts, up to three. The database counts earlier matches, distinct players, and the most recent earlier date.
+7. Flag a candidate when it has never happened, when it has happened at most 25 times (`DEFAULT_MAX_PRIOR_GAMES`), or when the last earlier match is at least 10 years before this game (`STALE_YEARS`), even if the raw count is large. A plain 30-point night whose last example was last week still skips.
+8. Keep the simplest phrase that is still rare. An extra stat has to cut the count to a third or less (and by at least 3), or turn a line that has happened into one that has not. When two phrasings are equally rare, the shorter or looser one wins.
 
-An ordinary line, including a plain 30-point night or a plain triple-double in the modern league, produces no claim.
+This file has no final scores, win/loss, birthdates, draft info, or play-by-play. Claims that need those are not invented.
 
 Counts use games strictly before that line's date. Same-calendar-day games are not counted unless the line has a tip time (`HH:MM` or `HH:MM:SS`, on the same clock as the other games). With a tip time, a same-day game counts only when its tip is earlier. If the history has no tip times, pass `same_day_tips` (a `game_id` to tip time) or the same-day games stay out, and the result says which of those it did. A missing tip time does not block the check.
 
@@ -27,8 +29,8 @@ A missing historical stat is NULL, not zero. It does not meet a threshold. A sto
 
 The history is not equally complete for every stat. The claim carries a scope the writer uses instead of "in NBA history":
 
-- Points are recorded across the file, so a points claim can say "in this database."
-- Rebounds, assists, and minutes are patchy in the 1950s and 1960s. A claim that uses rebounds or assists is scoped from 1970-71 when the file reaches back that far. Minutes are not one of the notable stats.
+- Points, field goals, and free-throw attempts are treated as recorded across the file, so those claims can say "in this database." An absence counts team games in this file between two same-team appearances in the same season.
+- Rebounds, assists, and minutes are patchy in the 1950s and 1960s. A claim that uses them is scoped from 1970-71 when the file reaches back that far. Turnovers are scoped from 1977-78. Plus-minus from 1996-97. Offensive and defensive rebounds from 1973-74.
 - Steals and blocks are shaky before 1983-84. Those claims count 1983-84 and later.
 - Made threes start with the 1979-80 season.
 - There is no play-by-play in this database.

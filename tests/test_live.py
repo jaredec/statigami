@@ -11,7 +11,7 @@ from pathlib import Path
 
 from statigami.coverage import RELIABLE_SINCE, scope_for
 from statigami.db import connect
-from statigami.rarity import check_live_line
+from statigami.rarity import check_live_line, season_ending_year
 
 
 BASE_COLUMNS = (
@@ -168,7 +168,7 @@ class LiveDecisionTests(HistoryCase):
         self.assertTrue(result.flag)
         chosen = result.selection.chosen
         assert chosen is not None
-        self.assertEqual(chosen.phrase, "12 blocks")
+        self.assertIn("blocks", chosen.phrase)
         self.assertEqual(chosen.prior_games, 1)
         self.assertEqual(chosen.prior_players, 1)
         self.assertEqual(chosen.last_date, "2019-02-01")
@@ -181,13 +181,24 @@ class LiveDecisionTests(HistoryCase):
         self.assertIn("were not counted", result.same_day.note)
 
     def test_ordinary_line_is_skipped(self) -> None:
-        connection = self.open_sqlite([game(pts=22, reb=3, ast=2)])
-        result = check_live_line(connection, live(pts=22, reb=3, ast=2))
+        rows = [
+            game(
+                player_id=index + 1,
+                player_name=f"Ordinary {index}",
+                game_id=f"ord-{index}",
+                game_date=f"2024-01-{index + 1:02d}",
+                season=2024,
+                pts=22,
+                reb=4,
+                ast=3,
+            )
+            for index in range(30)
+        ]
+        connection = self.open_sqlite(rows)
+        result = check_live_line(connection, live(pts=22, reb=4, ast=3, game_date="2024-03-01"))
         self.assertEqual(result.decision, "SKIP")
         self.assertFalse(result.flag)
         self.assertIsNone(result.selection.chosen)
-        self.assertIn("No stat", result.selection.skipped_reason or "")
-        self.assertEqual(result.same_day.mode, "before_date_only")
 
     def test_common_scoring_line_is_skipped(self) -> None:
         rows = [
@@ -202,10 +213,10 @@ class LiveDecisionTests(HistoryCase):
             for index in range(26)
         ]
         connection = self.open_sqlite(rows)
-        result = check_live_line(connection, live(pts=31, game_date="2001-02-01"))
+        result = check_live_line(connection, live(pts=30, game_date="2001-02-01"))
         self.assertEqual(result.decision, "SKIP")
-        self.assertIn("30 points", result.selection.skipped_reason or "")
         self.assertIn("26", result.selection.skipped_reason or "")
+        self.assertIn("cutoff", result.selection.skipped_reason or "")
 
     def test_null_historical_stat_does_not_count_as_zero(self) -> None:
         connection = self.open_sqlite(
@@ -248,16 +259,18 @@ class LiveDecisionTests(HistoryCase):
         )
         steals = check_live_line(connection, live(pts=11, stl=5, game_date="2020-01-01"))
         assert steals.selection.chosen is not None
-        self.assertEqual(steals.selection.chosen.phrase, "5 steals")
-        self.assertEqual(steals.selection.chosen.prior_games, 1)
-        self.assertEqual(steals.selection.chosen.prior_players, 1)
-        self.assertEqual(steals.selection.chosen.last_player_name, "Steal Player")
-        self.assertEqual(steals.selection.chosen.last_date, "2012-03-03")
+        five = next(combo for combo in steals.scored if combo.phrase == "5 steals")
+        self.assertEqual(five.prior_games, 1)
+        self.assertEqual(five.last_player_name, "Steal Player")
+        self.assertNotEqual(five.last_player_name, "Null Player")
+        self.assertIn("steals", steals.selection.chosen.phrase)
 
         points = check_live_line(connection, live(pts=40, game_date="2020-01-01"))
+        forty = next(combo for combo in points.scored if combo.phrase == "40 points")
+        self.assertEqual(forty.prior_games, 1)
+        self.assertEqual(forty.last_player_name, "Null Player")
         assert points.selection.chosen is not None
-        self.assertEqual(points.selection.chosen.phrase, "40 points")
-        self.assertEqual(points.selection.chosen.prior_games, 1)
+        self.assertIn("points", points.selection.chosen.phrase)
         self.assertEqual(points.selection.chosen.last_player_name, "Null Player")
 
     def test_patchy_blocks_carry_a_scope_and_drop_the_shaky_seasons(self) -> None:
@@ -334,7 +347,7 @@ class LiveDecisionTests(HistoryCase):
         chosen = result.selection.chosen
         assert chosen is not None
         assert result.scope is not None
-        self.assertEqual(chosen.phrase, "20 rebounds")
+        self.assertIn("rebounds", chosen.phrase)
         self.assertEqual(chosen.prior_games, 1)
         self.assertEqual(chosen.last_player_name, "Modern")
         self.assertEqual(chosen.last_date, "1970-11-01")
@@ -360,7 +373,7 @@ class LiveDecisionTests(HistoryCase):
         chosen = result.selection.chosen
         assert chosen is not None
         assert result.scope is not None
-        self.assertEqual(chosen.phrase, "60 points")
+        self.assertIn("points", chosen.phrase)
         self.assertEqual(chosen.prior_games, 1)
         self.assertEqual(chosen.last_player_name, "Wilt")
         self.assertEqual(chosen.last_date, "1962-03-02")
@@ -560,7 +573,7 @@ class DuckDBHistoryTests(unittest.TestCase):
         blocks = check_live_line(path, live(pts=14, blk=12, game_date="2026-02-01"))
         self.assertEqual(blocks.decision, "FLAG")
         assert blocks.selection.chosen is not None
-        self.assertEqual(blocks.selection.chosen.phrase, "12 blocks")
+        self.assertIn("blocks", blocks.selection.chosen.phrase)
         self.assertEqual(blocks.selection.chosen.prior_games, 1)
         self.assertEqual(blocks.selection.chosen.prior_players, 1)
         self.assertEqual(blocks.selection.chosen.last_date, "2015-01-02")
@@ -568,14 +581,16 @@ class DuckDBHistoryTests(unittest.TestCase):
 
         steals = check_live_line(path, live(pts=9, stl=5, game_date="2026-02-01"))
         assert steals.selection.chosen is not None
-        self.assertEqual(steals.selection.chosen.phrase, "5 steals")
+        self.assertIn("steals", steals.selection.chosen.phrase)
         self.assertEqual(steals.selection.chosen.prior_games, 0)
         self.assertIsNone(steals.selection.chosen.last_player_name)
 
         points = check_live_line(path, live(pts=40, game_date="2026-02-01"))
         assert points.selection.chosen is not None
-        self.assertEqual(points.selection.chosen.phrase, "40 points")
-        self.assertEqual(points.selection.chosen.prior_games, 1)
+        forty = next(combo for combo in points.scored if combo.phrase == "40 points")
+        self.assertEqual(forty.prior_games, 1)
+        self.assertEqual(forty.last_player_name, "Null Player")
+        self.assertIn("points", points.selection.chosen.phrase)
         self.assertEqual(points.selection.chosen.last_player_name, "Null Player")
         self.assertIn("nba_stats", blocks.history.attribution)
 

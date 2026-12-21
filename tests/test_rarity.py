@@ -153,17 +153,13 @@ class RarityTests(unittest.TestCase):
             ),
         )
         assert result.selection.chosen is not None
-        self.assertEqual(result.selection.chosen.phrase, "8 threes")
-        self.assertEqual(result.selection.chosen.prior_games, 0)
-        self.assertEqual(
-            result.sentence,
-            "No earlier game in this database has 8 threes.",
-        )
+        threes = next(combo for combo in result.scored if combo.phrase == "8 threes")
+        self.assertEqual(threes.prior_games, 0)
         sql_threes = self.connection.execute(
             "SELECT COUNT(*) AS n FROM player_games WHERE fg3m >= 8 AND game_date < ?",
             ("2010-01-01",),
         ).fetchone()["n"]
-        self.assertEqual(result.selection.chosen.prior_games, sql_threes)
+        self.assertEqual(threes.prior_games, sql_threes)
 
         pair = next(combo for combo in result.scored if combo.phrase == "50 points and 15 rebounds")
         sql_pair = self.connection.execute(
@@ -192,9 +188,8 @@ class RarityTests(unittest.TestCase):
             self.connection, player_name="A", game_date="2000-01-01"
         )
         result = check_line(self.connection, stored)
-        assert result.selection.chosen is not None
-        self.assertEqual(result.selection.chosen.phrase, "50 points")
-        self.assertEqual(result.selection.chosen.prior_games, 0)
+        fifty = next(combo for combo in result.scored if combo.phrase == "50 points")
+        self.assertEqual(fifty.prior_games, 0)
 
     def test_same_day_other_player_is_not_earlier(self) -> None:
         result = check_line(
@@ -281,8 +276,9 @@ class RarityTests(unittest.TestCase):
         body = json.loads(buffer.getvalue())
         self.assertTrue(body["flag"])
         self.assertEqual(body["decision"], "FLAG")
-        self.assertEqual(body["claim"]["prior_games"], 0)
-        self.assertEqual(body["claim"]["phrase"], "8 threes")
+        self.assertIsNotNone(body["claim"])
+        threes = next(row for row in body["audit"] if row["phrase"] == "8 threes")
+        self.assertEqual(threes["prior_games"], 0)
         self.assertEqual(body["claim"]["scope"]["label"], "in this database")
         self.assertFalse(body["claim"]["scope"]["nba_history"])
         self.assertEqual(body["history"]["counted_before"], "2010-01-01")

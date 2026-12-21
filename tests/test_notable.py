@@ -10,6 +10,7 @@ from statigami.notable import (
     facts_for_line,
     gain_worth_it,
     phrase,
+    return_fact,
     select_combo,
 )
 
@@ -29,28 +30,74 @@ def scored(text: str, games: int, keys: list[str]) -> ScoredCombo:
 
 
 class FactTests(unittest.TestCase):
-    def test_highest_rung_only(self) -> None:
-        facts = facts_for_line(line(pts=81, reb=6, ast=2, stl=3, blk=1, fg3m=7))
-        self.assertEqual([fact.key for fact in facts], ["pts>=80"])
+    def test_exact_total_and_round_steps(self) -> None:
+        keys = [fact.key for fact in facts_for_line(line(pts=81, reb=6, ast=2, stl=3, blk=1, fg3m=7))]
+        self.assertIn("pts>=80", keys)
+        self.assertIn("pts>=81", keys)
+        self.assertIn("fg3m>=7", keys)
+        self.assertIn("stl>=3", keys)
 
-    def test_round_points_do_not_use_the_raw_total(self) -> None:
-        facts = facts_for_line(line(pts=105))
-        self.assertEqual([fact.key for fact in facts], ["pts>=100"])
+    def test_exact_total_above_100(self) -> None:
+        keys = [fact.key for fact in facts_for_line(line(pts=105))]
+        self.assertIn("pts>=100", keys)
+        self.assertIn("pts>=105", keys)
 
     def test_free_throws_are_their_own_threshold(self) -> None:
-        facts = facts_for_line(line(pts=83, ftm=36, fg3m=7, reb=9, ast=3, stl=2, blk=2))
-        self.assertEqual([fact.key for fact in facts], ["pts>=80", "ftm>=36"])
+        keys = [fact.key for fact in facts_for_line(line(pts=83, ftm=36, fg3m=7, reb=9, ast=3, stl=2, blk=2))]
+        self.assertIn("pts>=80", keys)
+        self.assertIn("ftm>=36", keys)
 
-    def test_threes_can_say_the_actual_total_past_the_ladder(self) -> None:
-        facts = facts_for_line(line(fg3m=18))
-        self.assertEqual([fact.key for fact in facts], ["fg3m>=18"])
+    def test_threes_can_say_the_actual_total(self) -> None:
+        keys = [fact.key for fact in facts_for_line(line(fg3m=18))]
+        self.assertIn("fg3m>=18", keys)
+        self.assertIn("fg3m>=5", keys)
+
+    def test_plain_47_points_include_45_and_the_exact_total(self) -> None:
+        keys = [fact.key for fact in facts_for_line(line(pts=47))]
+        self.assertIn("pts>=40", keys)
+        self.assertIn("pts>=45", keys)
+        self.assertIn("pts>=47", keys)
+
+    def test_field_goal_percentage_uses_the_attempt_total(self) -> None:
+        facts = facts_for_line(line(pts=54, fgm=23, fga=38))
+        keys = [fact.key for fact in facts]
+        self.assertIn("pts>=50", keys)
+        self.assertIn("fga>=38@60", keys)
+        rate = next(fact for fact in facts if fact.kind == "rate")
+        self.assertEqual(rate.label, "60% or better on at least 38 field goal attempts")
+        self.assertTrue(rate.matches({"fgm": 28, "fga": 46}))
+        self.assertFalse(rate.matches({"fgm": None, "fga": 46}))
+        self.assertFalse(rate.matches({"fgm": 28, "fga": None}))
+        self.assertFalse(rate.matches({"fgm": 18, "fga": 40}))
+        self.assertFalse(rate.matches({"fgm": 16, "fga": 20}))
+
+    def test_low_volume_shooting_is_not_a_percentage_fact(self) -> None:
+        facts = facts_for_line(line(pts=30, fgm=12, fga=15))
+        self.assertFalse(any(fact.kind == "rate" for fact in facts))
+
+    def test_return_fact_starts_at_five_missed_games_and_45_points(self) -> None:
+        fact = return_fact(47, 5)
+        assert fact is not None
+        self.assertEqual(fact.threshold, 45)
+        self.assertEqual(fact.missed_games, 5)
+        self.assertIn("at least 5 team games", fact.label)
+        self.assertIsNone(return_fact(47, 4))
+        self.assertIsNone(return_fact(20, 9))
+        longer = return_fact(47, 9)
+        assert longer is not None
+        self.assertEqual(longer.missed_games, 9)
+        self.assertFalse(fact.matches({"pts": 47, "missed_team_games": None}))
+        self.assertFalse(fact.matches({"pts": 44, "missed_team_games": 5}))
+        self.assertTrue(fact.matches({"pts": 46, "missed_team_games": 6}))
 
     def test_quiet_line_has_no_facts(self) -> None:
-        self.assertEqual(facts_for_line(line(pts=22, reb=5, ast=3, stl=1, fg3m=2)), ())
+        self.assertEqual(facts_for_line(line(pts=12, reb=4, ast=3, stl=1, blk=1, fg3m=2, ftm=4)), ())
 
     def test_plain_triple_double(self) -> None:
-        facts = facts_for_line(line(pts=12, reb=11, ast=10, stl=1, blk=0, fg3m=2))
-        self.assertEqual([fact.key for fact in facts], ["td:pts+reb+ast"])
+        keys = [fact.key for fact in facts_for_line(line(pts=12, reb=11, ast=10, stl=1, blk=0, fg3m=2))]
+        self.assertIn("td:pts+reb+ast", keys)
+        self.assertIn("reb>=10", keys)
+        self.assertIn("ast>=10", keys)
 
     def test_quadruple_double_replaces_triple_double(self) -> None:
         facts = facts_for_line(line(pts=10, reb=10, ast=10, stl=10, blk=3))
@@ -61,16 +108,16 @@ class FactTests(unittest.TestCase):
 
     def test_five_by_five_without_double_digits(self) -> None:
         facts = facts_for_line(line(pts=9, reb=9, ast=9, stl=9, blk=9))
-        self.assertEqual(
-            [fact.key for fact in facts],
-            ["stl>=9", "blk>=9", "five-by-five"],
-        )
+        keys = [fact.key for fact in facts]
+        self.assertIn("stl>=9", keys)
+        self.assertIn("blk>=9", keys)
+        self.assertIn("five-by-five", keys)
 
 
 class PhraseTests(unittest.TestCase):
     def test_points_fold_into_a_triple_double(self) -> None:
         facts = facts_for_line(line(pts=44, reb=16, ast=12, stl=1, blk=0, fg3m=9))
-        points = next(fact for fact in facts if fact.column == "pts")
+        points = next(fact for fact in facts if fact.column == "pts" and fact.threshold == 40)
         shape = next(fact for fact in facts if fact.shape == "td")
         self.assertEqual(
             phrase((points, shape)),
@@ -79,12 +126,15 @@ class PhraseTests(unittest.TestCase):
 
     def test_two_stats(self) -> None:
         facts = facts_for_line(line(pts=52, reb=18))
-        self.assertEqual(phrase(facts), "50 points and 15 rebounds")
+        points = next(fact for fact in facts if fact.key == "pts>=50")
+        rebounds = next(fact for fact in facts if fact.key == "reb>=15")
+        self.assertEqual(phrase((points, rebounds)), "50 points and 15 rebounds")
 
     def test_triple_double_label_lists_the_categories(self) -> None:
         facts = facts_for_line(line(pts=12, reb=11, ast=10))
+        shape = next(fact for fact in facts if fact.shape == "td")
         self.assertEqual(
-            facts[0].label,
+            shape.label,
             "a triple-double (points, rebounds, and assists)",
         )
 

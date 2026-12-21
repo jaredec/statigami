@@ -7,6 +7,7 @@ writer can rephrase the template, and it has to keep the numbers.
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -27,11 +28,24 @@ from statigami.notable import (
     ScoredCombo,
     Selection,
     combinations,
+    COUNTING_SPECS,
+    SPAN_LENGTHS,
+    SPAN_PER_GAME,
+    SPAN_STATS,
+    combined_fact,
     facts_for_line,
+    led_fact,
     line_summary,
+    mark_stale,
+    month_fact,
     phrase,
+    return_fact,
+    round_mark,
     select_combo,
     stat_label,
+    streak_fact,
+    teammate_fact,
+    window_fact,
 )
 
 
@@ -52,6 +66,16 @@ class PlayerLine:
     matchup: str | None = None
     season_type: str | None = None
     tip_time: str | None = None
+    fgm: int | None = None
+    fga: int | None = None
+    fta: int | None = None
+    tov: int | None = None
+    pf: int | None = None
+    minutes: int | None = None
+    plus_minus: int | None = None
+    oreb: int | None = None
+    dreb: int | None = None
+    season: int | None = None
 
     def mapping(self) -> dict[str, int]:
         return {
@@ -63,6 +87,20 @@ class PlayerLine:
             "fg3m": self.fg3m,
             "ftm": self.ftm,
         }
+
+    def box_score(self) -> dict[str, object]:
+        """Counting line plus optional makes and attempts. Missing shots stay missing."""
+        values: dict[str, object] = dict(self.mapping())
+        values["fgm"] = self.fgm
+        values["fga"] = self.fga
+        values["fta"] = self.fta
+        values["tov"] = self.tov
+        values["pf"] = self.pf
+        values["min"] = self.minutes
+        values["plus_minus"] = self.plus_minus
+        values["oreb"] = self.oreb
+        values["dreb"] = self.dreb
+        return values
 
 
 @dataclass(frozen=True)
@@ -231,7 +269,7 @@ def check_line(
     """
     history = history_summary(connection)
     same_day, include_same_day = _same_day_plan(connection, line, same_day_tips)
-    facts = facts_for_line(line.mapping())
+    facts = _facts_for_checked_line(connection, line)
     if not facts:
         selection = select_combo((), max_prior=max_prior)
         return CheckResult(
@@ -244,15 +282,15 @@ def check_line(
             same_day=same_day,
             scope=None,
         )
-    rows = _candidate_rows(
-        connection,
-        facts,
-        line,
-        include_same_day=include_same_day,
-        same_day_tips=same_day_tips,
-    )
     scored = tuple(
-        _score(combo, rows, history.min_season)
+        _score_combo(
+            connection,
+            combo,
+            line,
+            history.min_season,
+            include_same_day=include_same_day,
+            same_day_tips=same_day_tips,
+        )
         for combo in combinations(facts, max_parts=max_parts)
     )
     selection = select_combo(scored, max_prior=max_prior)
@@ -282,14 +320,769 @@ def check_line(
     )
 
 
+def _facts_for_checked_line(connection: Any, line: PlayerLine) -> tuple[Fact, ...]:
+    found = list(facts_for_line(line.box_score()))
+    missed = _live_missed_games(connection, line)
+    if missed is not None:
+        absence = return_fact(line.pts, missed)
+        if absence is not None:
+            found.append(absence)
+    found.extend(_window_facts(connection, line))
+    found.extend(_streak_facts(connection, line))
+    found.extend(_month_facts(connection, line))
+    found.extend(_teammate_facts(connection, line))
+    found.extend(_led_facts(connection, line))
+    return tuple(sorted(found, key=lambda fact: (fact.order, fact.key)))
+
+
+_SIMPLE = frozenset({"stat", "low", "rate", "all"})
+_BOX = (
+    "player_id", "player_name", "team_abbreviation", "game_id", "game_date",
+    "season", "season_type", "matchup", "min", "pts", "reb", "ast", "stl",
+    "blk", "fg3m", "ftm", "fgm", "fga", "fta", "tov", "pf", "plus_minus",
+)
+
+
+def _score_combo(
+    connection: Any,
+    combo: tuple[Fact, ...],
+    line: PlayerLine,
+    min_season: int,
+    *,
+    include_same_day: bool,
+    same_day_tips: Mapping[str, str] | None,
+) -> ScoredCombo:
+    scope = scope_for(_columns_used(combo), min_season=min_season)
+    kinds = {fact.kind for fact in combo}
+    if kinds <= _SIMPLE:
+        return _score_table_combo(
+            connection, combo, line, scope, include_same_day, same_day_tips
+        )
+    if "return" in kinds and kinds <= _SIMPLE | {"return"}:
+        return _score_return_combo(
+            connection, combo, line, scope, include_same_day, same_day_tips
+        )
+    if len(combo) == 1:
+        return _score_special(
+            connection, combo[0], line, scope, include_same_day
+        )
+    return _empty_score(combo, scope, line)
+
+
+def _score_table_combo(
+    connection: Any,
+    combo: tuple[Fact, ...],
+    line: PlayerLine,
+    scope: Scope,
+    include_same_day: bool,
+    same_day_tips: Mapping[str, str] | None,
+) -> ScoredCombo:
+    names = column_names(connection)
+    date_sql, date_params = _earlier_sql(line, include_same_day, names, same_day_tips)
+    fact_sql, fact_params = _fact_sql(combo)
+    scope_sql, scope_params = _scope_sql(scope)
+    where = " AND ".join(part for part in (date_sql, scope_sql, fact_sql) if part)
+    params = [*date_params, *scope_params, *fact_params]
+    counted = connection.execute(
+        f"SELECT COUNT(*) AS games, COUNT(DISTINCT player_id) AS players FROM player_games WHERE {where}",
+        params,
+    ).fetchone()
+    games = int(counted["games"]) if counted else 0
+    players = int(counted["players"]) if counted else 0
+    last = None
+    seasons: tuple[int, ...] | None = None
+    if games:
+        selected = [column for column in _BOX if column in names]
+        last = _as_dict(
+            connection.execute(
+                f"""
+                SELECT {", ".join(selected)}
+                FROM player_games
+                WHERE {where}
+                ORDER BY game_date DESC, game_id DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+        )
+        if games <= 400:
+            grouped = connection.execute(
+                f"SELECT season, COUNT(*) AS n FROM player_games WHERE {where} GROUP BY season",
+                params,
+            ).fetchall()
+            seasons = tuple(
+                int(row["season"])
+                for row in grouped
+                if row["season"] is not None
+                for _ in range(int(row["n"]))
+            )
+    return _pack(combo, games, players, last, seasons, line, scope)
+
+
+def _score_return_combo(
+    connection: Any,
+    combo: tuple[Fact, ...],
+    line: PlayerLine,
+    scope: Scope,
+    include_same_day: bool,
+    same_day_tips: Mapping[str, str] | None,
+) -> ScoredCombo:
+    del same_day_tips
+    absence = next(fact for fact in combo if fact.kind == "return")
+    others = tuple(fact for fact in combo if fact.kind != "return")
+    rows = _return_rows(connection, absence.threshold, line.game_date, include_same_day)
+    matched = []
+    for row in rows:
+        if int(row["missed"]) < absence.missed_games:
+            continue
+        if scope.since_season is not None:
+            season = row.get("season")
+            if season is None or int(season) < scope.since_season:
+                continue
+        if others and not all(fact.matches(row) for fact in others):
+            continue
+        if line.player_id is not None and line.game_id and int(row["player_id"]) == int(line.player_id) and str(row["game_id"]) == str(line.game_id):
+            continue
+        matched.append(row)
+    last = max(matched, key=_recency_key) if matched else None
+    seasons = tuple(int(row["season"]) for row in matched if row.get("season") is not None)
+    players = {row["player_id"] for row in matched}
+    return _pack(combo, len(matched), len(players), last, seasons, line, scope)
+
+
+def _score_special(
+    connection: Any,
+    fact: Fact,
+    line: PlayerLine,
+    scope: Scope,
+    include_same_day: bool,
+) -> ScoredCombo:
+    combo = (fact,)
+    if fact.kind == "window":
+        return _score_window(connection, fact, line, scope)
+    if fact.kind == "streak":
+        return _score_streak(connection, fact, line, scope)
+    if fact.kind == "month":
+        return _score_month(connection, fact, line, scope)
+    if fact.kind == "teammates":
+        return _score_teammates(connection, fact, line, scope)
+    if fact.kind == "combined":
+        return _score_combined(connection, fact, line, scope)
+    if fact.kind == "led":
+        return _score_led(connection, fact, line, scope)
+    del include_same_day
+    return _empty_score(combo, scope, line)
+
+
+def _empty_score(combo: tuple[Fact, ...], scope: Scope, line: PlayerLine) -> ScoredCombo:
+    return _pack(combo, 0, 0, None, (), line, scope)
+
+
+def _pack(
+    combo: tuple[Fact, ...],
+    games: int,
+    players: int,
+    last: Mapping[str, Any] | None,
+    seasons: tuple[int, ...] | None,
+    line: PlayerLine,
+    scope: Scope,
+) -> ScoredCombo:
+    last_date = _date_text(last["game_date"]) if last is not None else None
+    last_line = None
+    if last is not None and all(
+        key in last for key in ("pts", "reb", "ast", "stl", "blk", "fg3m", "ftm")
+    ):
+        last_line = line_summary(last)
+    return ScoredCombo(
+        facts=combo,
+        phrase=phrase(combo),
+        prior_games=games,
+        prior_players=players,
+        last_date=last_date,
+        last_player_name=str(last["player_name"]) if last is not None else None,
+        last_detail=_last_detail(last) if last is not None else None,
+        last_line=last_line,
+        stale=mark_stale(last_date, line.game_date),
+        scope_since=scope.since_season,
+        match_seasons=seasons,
+    )
+
+
+def _earlier_sql(
+    line: PlayerLine,
+    include_same_day: bool,
+    names: set[str],
+    same_day_tips: Mapping[str, str] | None,
+) -> tuple[str, list[object]]:
+    tips = _normalize_tip_map(same_day_tips)
+    if include_same_day and line.tip_time and "tip_time" in names:
+        clause = "(game_date < ? OR (game_date = ? AND tip_time IS NOT NULL AND tip_time < ?))"
+        params: list[object] = [line.game_date, line.game_date, line.tip_time]
+    elif include_same_day and line.tip_time and tips:
+        earlier = [game_id for game_id, tip in tips.items() if tip < line.tip_time]
+        if earlier:
+            marks = ", ".join("?" for _ in earlier)
+            clause = f"(game_date < ? OR (game_date = ? AND game_id IN ({marks})))"
+            params = [line.game_date, line.game_date, *earlier]
+        else:
+            clause, params = "game_date < ?", [line.game_date]
+    else:
+        clause, params = "game_date < ?", [line.game_date]
+    if line.player_id is not None and line.game_id:
+        clause = f"{clause} AND NOT (player_id = ? AND game_id = ?)"
+        params.extend([line.player_id, line.game_id])
+    return clause, params
+
+
+def _scope_sql(scope: Scope) -> tuple[str, list[object]]:
+    if scope.since_season is None:
+        return "", []
+    return "season >= ?", [scope.since_season]
+
+
+def _fact_sql(facts: Sequence[Fact]) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    for fact in facts:
+        clause, fact_params = fact.sql()
+        clauses.append(f"({clause})")
+        params.extend(fact_params)
+    return " AND ".join(clauses), params
+
+
+def _previous_games(connection: Any, line: PlayerLine, limit: int) -> list[dict[str, Any]]:
+    if line.player_id is None or limit < 1:
+        return []
+    names = column_names(connection)
+    selected = [column for column in _BOX if column in names]
+    rows = _mapping_rows(
+        connection.execute(
+            f"""
+            SELECT {", ".join(selected)}
+            FROM player_games
+            WHERE player_id = ? AND game_date < ?
+            ORDER BY game_date DESC, game_id DESC
+            LIMIT ?
+            """,
+            (line.player_id, line.game_date, limit),
+        )
+    )
+    return rows
+
+
+def _stat_from_line(line: PlayerLine, column: str) -> int | None:
+    box = line.box_score()
+    value = box.get(column)
+    if value is None:
+        return None
+    return int(value)
+
+
+def _window_facts(connection: Any, line: PlayerLine) -> list[Fact]:
+    if line.player_id is None:
+        return []
+    previous = list(reversed(_previous_games(connection, line, max(SPAN_LENGTHS) - 1)))
+    current = {column: _stat_from_line(line, column) for column in SPAN_STATS}
+    games = [*previous, current]
+    facts: list[Fact] = []
+    for length in SPAN_LENGTHS:
+        if len(games) < length:
+            continue
+        window = games[-length:]
+        included: list[tuple[str, int]] = []
+        for column in SPAN_STATS:
+            if any(game.get(column) is None for game in window):
+                continue
+            total = sum(int(game[column]) for game in window)
+            if total >= SPAN_PER_GAME[column] * length:
+                included.append((column, total))
+        for column, total in included:
+            facts.append(window_fact((column,), (total,), length))
+        if len(included) >= 2:
+            columns, totals = zip(*included)
+            facts.append(window_fact(columns, totals, length))
+    return facts
+
+
+def _streak_facts(connection: Any, line: PlayerLine) -> list[Fact]:
+    if line.player_id is None:
+        return []
+    marks = _line_marks(line)
+    if not marks:
+        return []
+    previous = _previous_games(connection, line, 20)
+    facts: list[Fact] = []
+    upper = min(3, len(marks))
+    for size in range(1, upper + 1):
+        for subset in itertools.combinations(marks, size):
+            length = 1
+            for game in previous:
+                if all(_recorded_at_least(game, column, threshold) for column, threshold in subset):
+                    length += 1
+                else:
+                    break
+            if length >= 2:
+                columns, thresholds = zip(*subset)
+                facts.append(streak_fact(columns, thresholds, length))
+    return facts
+
+
+def _line_marks(line: PlayerLine) -> list[tuple[str, int]]:
+    marks: list[tuple[str, int]] = []
+    box = line.box_score()
+    for column, (floor, step, _low) in COUNTING_SPECS.items():
+        if column not in SPAN_STATS or box.get(column) is None:
+            continue
+        rung = round_mark(int(box[column]), floor, step)
+        if rung is not None:
+            marks.append((column, rung))
+    return marks
+
+
+def _recorded_at_least(row: Mapping[str, Any], column: str, threshold: int) -> bool:
+    value = row.get(column)
+    if value is None:
+        return False
+    return int(value) >= threshold
+
+
+def _month_facts(connection: Any, line: PlayerLine) -> list[Fact]:
+    if line.player_id is None:
+        return []
+    month = line.game_date[:7]
+    names = column_names(connection)
+    selected = [column for column in SPAN_STATS if column in names]
+    if not selected:
+        return []
+    rows = _mapping_rows(
+        connection.execute(
+            f"""
+            SELECT {", ".join(selected)}
+            FROM player_games
+            WHERE player_id = ? AND game_date < ? AND substr(game_date, 1, 7) = ?
+            """,
+            (line.player_id, line.game_date, month),
+        )
+    )
+    totals: dict[str, int] = {}
+    current = {column: _stat_from_line(line, column) for column in selected}
+    for column in selected:
+        if current[column] is None or any(row.get(column) is None for row in rows):
+            continue
+        totals[column] = sum(int(row[column]) for row in rows) + int(current[column])
+    included = [
+        (column, total)
+        for column, total in totals.items()
+        if total >= SPAN_PER_GAME[column] * 12
+    ]
+    facts: list[Fact] = []
+    for column, total in included:
+        facts.append(month_fact((column,), (total,)))
+    if len(included) >= 2:
+        columns, values = zip(*included)
+        facts.append(month_fact(columns, values))
+    return facts
+
+
+def _teammate_facts(connection: Any, line: PlayerLine) -> list[Fact]:
+    if not line.game_id or not line.team_abbreviation:
+        return []
+    names = column_names(connection)
+    selected = [column for column in _BOX if column in names]
+    rows = _mapping_rows(
+        connection.execute(
+            f"""
+            SELECT {", ".join(selected)}
+            FROM player_games
+            WHERE game_id = ? AND team_abbreviation = ?
+            """,
+            (line.game_id, line.team_abbreviation),
+        )
+    )
+    others = [
+        row for row in rows
+        if line.player_id is None or int(row["player_id"]) != int(line.player_id)
+    ]
+    if not others:
+        return []
+    best = max(others, key=lambda row: int(row["pts"] or 0))
+    shared = _shared_marks(line, best)
+    facts: list[Fact] = []
+    for column, threshold in shared:
+        facts.append(teammate_fact((column,), (threshold,)))
+    if len(shared) >= 2:
+        columns, thresholds = zip(*shared)
+        facts.append(teammate_fact(columns, thresholds))
+    combined = _combined_marks(line, best)
+    for column, threshold in combined:
+        facts.append(combined_fact((column,), (threshold,)))
+    if len(combined) >= 2:
+        columns, thresholds = zip(*combined)
+        facts.append(combined_fact(columns, thresholds))
+    return facts
+
+
+def _shared_marks(line: PlayerLine, teammate: Mapping[str, Any]) -> list[tuple[str, int]]:
+    shared: list[tuple[str, int]] = []
+    for column, (floor, step, _low) in COUNTING_SPECS.items():
+        ours = _stat_from_line(line, column)
+        theirs = teammate.get(column)
+        if ours is None or theirs is None:
+            continue
+        rung = round_mark(min(ours, int(theirs)), floor, step)
+        if rung is not None:
+            shared.append((column, rung))
+    return shared
+
+
+_COMBINED_FLOOR = {"pts": 40, "fg3m": 6, "reb": 10, "ast": 8, "ftm": 10, "stl": 4, "blk": 4}
+
+
+def _combined_marks(line: PlayerLine, teammate: Mapping[str, Any]) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    for column, floor in _COMBINED_FLOOR.items():
+        ours = _stat_from_line(line, column)
+        theirs = teammate.get(column)
+        if ours is None or theirs is None:
+            continue
+        total = ours + int(theirs)
+        if total >= floor:
+            found.append((column, total))
+    return found
+
+
+_LED_COLUMNS = ("pts", "reb", "ast", "stl", "fg3m", "ftm")
+
+
+def _led_facts(connection: Any, line: PlayerLine) -> list[Fact]:
+    if not line.game_id:
+        return []
+    names = column_names(connection)
+    selected = [column for column in ("player_id", *_LED_COLUMNS) if column in names or column == "player_id"]
+    rows = _mapping_rows(
+        connection.execute(
+            f"SELECT {', '.join(selected)} FROM player_games WHERE game_id = ?",
+            (line.game_id,),
+        )
+    )
+    others = [
+        row for row in rows
+        if line.player_id is None or row.get("player_id") is None or int(row["player_id"]) != int(line.player_id)
+    ]
+    if not others:
+        return []
+    led: list[str] = []
+    for column in _LED_COLUMNS:
+        ours = _stat_from_line(line, column)
+        if ours is None:
+            continue
+        if any(row.get(column) is None for row in others):
+            continue
+        if all(int(row[column]) < ours for row in others):
+            led.append(column)
+    if len(led) < 4:
+        return []
+    return [led_fact(led)]
+
+
+def _score_window(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    sums = ", ".join(
+        f"SUM(p.{column}) AS {column}" for column in fact.columns
+    )
+    having = " AND ".join(
+        f"SUM(p.{column}) >= ?" for column in fact.columns
+    )
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit = f"AND {scope_sql}" if scope_sql else ""
+    sql = f"""
+        WITH seq AS (
+            SELECT player_id, player_name, game_id, game_date, season,
+                   {", ".join(fact.columns)},
+                   ROW_NUMBER() OVER (
+                       PARTITION BY player_id ORDER BY game_date, game_id
+                   ) AS rn
+            FROM player_games
+            WHERE game_date < ?
+              {scope_bit}
+        )
+        SELECT s.player_id AS player_id,
+               s.player_name AS player_name,
+               s.game_id AS game_id,
+               s.game_date AS game_date,
+               s.season AS season,
+               {sums}
+        FROM seq s
+        JOIN seq p
+          ON p.player_id = s.player_id
+         AND p.rn <= s.rn
+         AND p.rn > s.rn - ?
+        GROUP BY s.player_id, s.player_name, s.game_id, s.game_date, s.season
+        HAVING COUNT(*) = ? AND {having}
+    """
+    params: list[object] = [line.game_date, *scope_params, fact.n_games, fact.n_games, *fact.thresholds]
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_streak(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    hit = " AND ".join(
+        f"{column} >= {int(threshold)}" for column, threshold in zip(fact.columns, fact.thresholds)
+    )
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit = f"AND {scope_sql}" if scope_sql else ""
+    sql = f"""
+        WITH seq AS (
+            SELECT player_id, player_name, game_date, season,
+                   CASE WHEN {hit} THEN 1 ELSE 0 END AS hit,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY player_id ORDER BY game_date, game_id
+                   ) AS rn
+            FROM player_games
+            WHERE game_date < ?
+              {scope_bit}
+        ),
+        islands AS (
+            SELECT player_id, player_name, game_date, season, hit,
+                   rn - ROW_NUMBER() OVER (
+                       PARTITION BY player_id, hit ORDER BY rn
+                   ) AS grp
+            FROM seq
+        )
+        SELECT player_id,
+               MAX(player_name) AS player_name,
+               MAX(game_date) AS game_date,
+               MAX(season) AS season,
+               COUNT(*) AS streak
+        FROM islands
+        WHERE hit = 1
+        GROUP BY player_id, grp
+        HAVING COUNT(*) >= ?
+    """
+    params: list[object] = [line.game_date, *scope_params, fact.n_games]
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_month(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    sums = ", ".join(f"SUM({column}) AS {column}" for column in fact.columns)
+    having = " AND ".join(f"SUM({column}) >= ?" for column in fact.columns)
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit = f"AND {scope_sql}" if scope_sql else ""
+    month = line.game_date[:7]
+    sql = f"""
+        SELECT player_id,
+               MAX(player_name) AS player_name,
+               MAX(game_date) AS game_date,
+               MAX(season) AS season,
+               substr(game_date, 1, 7) AS month,
+               {sums}
+        FROM player_games
+        WHERE game_date < ?
+          AND substr(game_date, 1, 7) != ?
+          {scope_bit}
+        GROUP BY player_id, substr(game_date, 1, 7)
+        HAVING {having}
+    """
+    params = [line.game_date, month, *scope_params, *fact.thresholds]
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_teammates(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    pred = " AND ".join(
+        f"{column} >= ?" for column in fact.columns
+    )
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit = f"AND {scope_sql}" if scope_sql else ""
+    own_game = ""
+    params: list[object] = [line.game_date, *fact.thresholds, *scope_params]
+    if line.game_id:
+        own_game = "AND game_id != ?"
+        params.append(line.game_id)
+    sql = f"""
+        SELECT game_id,
+               team_abbreviation,
+               MAX(player_name) AS player_name,
+               MAX(game_date) AS game_date,
+               MAX(season) AS season,
+               COUNT(*) AS teammates
+        FROM player_games
+        WHERE game_date < ?
+          AND {pred}
+          {scope_bit}
+          {own_game}
+        GROUP BY game_id, team_abbreviation
+        HAVING COUNT(*) >= 2
+    """
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_combined(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    checks = " AND ".join(
+        f"(a.{column} + b.{column}) >= ?" for column in fact.columns
+    )
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit_a = f"AND a.{scope_sql}" if scope_sql else ""
+    own_game = ""
+    params: list[object] = [*fact.thresholds, line.game_date, *scope_params]
+    if line.game_id:
+        own_game = "AND a.game_id != ?"
+        params.append(line.game_id)
+    sql = f"""
+        SELECT a.game_id AS game_id,
+               a.team_abbreviation AS team_abbreviation,
+               a.player_name AS player_name,
+               a.game_date AS game_date,
+               a.season AS season
+        FROM player_games a
+        JOIN player_games b
+          ON b.game_id = a.game_id
+         AND b.team_abbreviation = a.team_abbreviation
+         AND b.player_id > a.player_id
+        WHERE {checks}
+          AND a.game_date < ?
+          {scope_bit_a}
+          {own_game}
+    """
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_led(connection: Any, fact: Fact, line: PlayerLine, scope: Scope) -> ScoredCombo:
+    # A player led each listed stat when they alone hold the game maximum.
+    maxes = ", ".join(f"MAX({column}) AS max_{column}" for column in fact.columns)
+    joins = []
+    preds = []
+    for column in fact.columns:
+        joins.append(
+            f"SUM(CASE WHEN p.{column} = m.max_{column} AND p.{column} IS NOT NULL THEN 1 ELSE 0 END) "
+            f"= 1"
+        )
+        preds.append(f"p.{column} = m.max_{column} AND p.{column} IS NOT NULL")
+    scope_sql, scope_params = _scope_sql(scope)
+    scope_bit = f"AND {scope_sql}" if scope_sql else ""
+    own_game = ""
+    params: list[object] = [line.game_date, *scope_params]
+    if line.game_id:
+        own_game = "AND game_id != ?"
+        params.append(line.game_id)
+    unique = " AND ".join(
+        f"(SELECT COUNT(*) FROM player_games q WHERE q.game_id = p.game_id AND q.{column} = p.{column}) = 1"
+        for column in fact.columns
+    )
+    equal = " AND ".join(
+        f"p.{column} = (SELECT MAX({column}) FROM player_games q WHERE q.game_id = p.game_id)"
+        for column in fact.columns
+    )
+    sql = f"""
+        SELECT p.player_id AS player_id,
+               p.player_name AS player_name,
+               p.game_id AS game_id,
+               p.game_date AS game_date,
+               p.season AS season
+        FROM player_games p
+        WHERE p.game_date < ?
+          {scope_bit}
+          {own_game}
+          AND {equal}
+          AND {unique}
+    """
+    del maxes, joins, preds
+    return _score_aggregate(connection, (fact,), line, scope, sql, params)
+
+
+def _score_aggregate(
+    connection: Any,
+    combo: tuple[Fact, ...],
+    line: PlayerLine,
+    scope: Scope,
+    sql: str,
+    params: Sequence[object],
+) -> ScoredCombo:
+    rows = _mapping_rows(connection.execute(sql, list(params)))
+    if not rows:
+        return _empty_score(combo, scope, line)
+    last = max(rows, key=_recency_key)
+    players = {row["player_id"] for row in rows if row.get("player_id") is not None}
+    if not players and rows and rows[0].get("game_id") is not None:
+        players = {row["game_id"] for row in rows}
+    seasons = tuple(int(row["season"]) for row in rows if row.get("season") is not None)
+    return _pack(combo, len(rows), len(players), last, seasons, line, scope)
+
+
+def season_ending_year(game_date: str, season: int | None = None) -> int | None:
+    """NBA season's ending year. October 2026 is 2026-27, so 2027.
+
+    July through September are left unknown. The caller can pass ``season``.
+    """
+    if season is not None:
+        return season
+    year_text, month_text, _day = game_date.split("-")
+    year = int(year_text)
+    month = int(month_text)
+    if month >= 10:
+        return year + 1
+    if month <= 6:
+        return year
+    return None
+
+
+def _live_missed_games(connection: Any, line: PlayerLine) -> int | None:
+    """Team games in this file between this appearance and the previous one.
+
+    The previous appearance has to be the same team and the same season.
+    A missing player id or team means the absence cannot be measured.
+    """
+    if line.player_id is None or not line.team_abbreviation:
+        return None
+    season = season_ending_year(line.game_date, line.season)
+    if season is None:
+        return None
+    previous = connection.execute(
+        """
+        SELECT game_date, team_abbreviation
+        FROM player_games
+        WHERE player_id = ? AND season = ? AND game_date < ?
+        ORDER BY game_date DESC, game_id DESC
+        LIMIT 1
+        """,
+        (line.player_id, season, line.game_date),
+    ).fetchone()
+    if previous is None or previous["game_date"] is None:
+        return None
+    if str(previous["team_abbreviation"] or "") != line.team_abbreviation:
+        return None
+    counted = connection.execute(
+        """
+        SELECT COUNT(DISTINCT game_id) AS n
+        FROM player_games
+        WHERE team_abbreviation = ?
+          AND season = ?
+          AND game_date > ?
+          AND game_date < ?
+          AND player_id != ?
+        """,
+        (
+            line.team_abbreviation,
+            season,
+            _date_text(previous["game_date"]),
+            line.game_date,
+            line.player_id,
+        ),
+    ).fetchone()
+    if counted is None:
+        return 0
+    return int(counted["n"])
+
+
 def _columns_used(facts: Sequence[Fact]) -> tuple[str, ...]:
     found: list[str] = []
     for fact in facts:
         if fact.column and fact.column not in found:
             found.append(fact.column)
+        if fact.attempt_column and fact.attempt_column not in found:
+            found.append(fact.attempt_column)
         for column in fact.columns:
             if column not in found:
                 found.append(column)
+        if fact.shape == "return" and "absence" not in found:
+            found.append("absence")
     return tuple(found)
 
 
@@ -342,60 +1135,73 @@ def _same_day_plan(
     )
 
 
-def _candidate_rows(
-    connection: Any,
-    facts: Sequence[Fact],
-    line: PlayerLine,
-    *,
-    include_same_day: bool,
-    same_day_tips: Mapping[str, str] | None,
+
+def _return_rows(
+    connection: Any, point_floor: int, game_date: str, include_same_day: bool
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[object] = []
-    names = column_names(connection)
-    selected = [
-        "player_id",
-        "player_name",
-        "team_abbreviation",
-        "game_id",
-        "game_date",
-        "season",
-        "season_type",
-        "matchup",
-        "pts",
-        "reb",
-        "ast",
-        "stl",
-        "blk",
-        "fg3m",
-        "ftm",
-    ]
-    if "tip_time" in names:
-        selected.append("tip_time")
-    if include_same_day:
-        date_sql = "(game_date < ? OR game_date = ?)"
-        params.extend((line.game_date, line.game_date))
-    else:
-        date_sql = "game_date < ?"
-        params.append(line.game_date)
-    for fact in facts:
-        clause, fact_params = fact.sql()
-        clauses.append(clause)
-        params.extend(fact_params)
+    """Earlier same-team returns and how many team games sat in the gap."""
+    date_sql = "game_date <= ?" if include_same_day else "game_date < ?"
     sql = f"""
-        SELECT {", ".join(selected)}
-        FROM player_games
-        WHERE {date_sql}
-          AND ({" OR ".join(clauses)})
+        WITH appearances AS (
+            SELECT player_id, game_id, game_date, season, team_abbreviation, pts,
+                   LAG(game_date) OVER (
+                       PARTITION BY player_id, season
+                       ORDER BY game_date, game_id
+                   ) AS prev_date,
+                   LAG(team_abbreviation) OVER (
+                       PARTITION BY player_id, season
+                       ORDER BY game_date, game_id
+                   ) AS prev_team
+            FROM player_games
+            WHERE season IS NOT NULL
+        ),
+        returns AS (
+            SELECT player_id, game_id, game_date, season, team_abbreviation, prev_date
+            FROM appearances
+            WHERE prev_date IS NOT NULL
+              AND prev_team = team_abbreviation
+              AND team_abbreviation IS NOT NULL
+              AND pts >= ?
+              AND {date_sql}
+        )
+        SELECT g.player_id AS player_id,
+               g.player_name AS player_name,
+               g.game_id AS game_id,
+               g.game_date AS game_date,
+               g.season AS season,
+               g.team_abbreviation AS team_abbreviation,
+               g.season_type AS season_type,
+               g.matchup AS matchup,
+               g.pts AS pts,
+               g.reb AS reb,
+               g.ast AS ast,
+               g.stl AS stl,
+               g.blk AS blk,
+               g.fg3m AS fg3m,
+               g.ftm AS ftm,
+               COUNT(DISTINCT t.game_id) AS missed
+        FROM returns r
+        JOIN player_games g
+          ON g.player_id = r.player_id AND g.game_id = r.game_id
+        JOIN player_games t
+          ON t.season = r.season
+         AND t.team_abbreviation = r.team_abbreviation
+         AND t.game_date > r.prev_date
+         AND t.game_date < r.game_date
+         AND t.player_id != r.player_id
+        GROUP BY g.player_id, g.player_name, g.game_id, g.game_date, g.season,
+                 g.team_abbreviation, g.season_type, g.matchup, g.pts, g.reb,
+                 g.ast, g.stl, g.blk, g.fg3m, g.ftm
     """
-    rows = _mapping_rows(connection.execute(sql, params))
-    tips = _normalize_tip_map(same_day_tips)
-    has_tip_column = "tip_time" in names
-    return [
-        row
-        for row in rows
-        if _is_earlier(row, line, has_tip_column=has_tip_column, tips=tips)
-    ]
+    return _mapping_rows(connection.execute(sql, (point_floor, game_date)))
+
+
+def _as_dict(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row
+    return {key: row[key] for key in row.keys()}
 
 
 def _mapping_rows(cursor: Any) -> list[dict[str, Any]]:
@@ -409,73 +1215,6 @@ def _mapping_rows(cursor: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def _is_earlier(
-    row: Mapping[str, Any],
-    line: PlayerLine,
-    *,
-    has_tip_column: bool,
-    tips: Mapping[str, str],
-) -> bool:
-    row_date = _date_text(row["game_date"])
-    if row_date < line.game_date:
-        return True
-    if row_date > line.game_date:
-        return False
-    if _same_player_game(row, line):
-        return False
-    tip = _row_tip(row, has_tip_column=has_tip_column, tips=tips)
-    if tip is None or line.tip_time is None:
-        return False
-    return tip < line.tip_time
-
-
-def _same_player_game(row: Mapping[str, Any], line: PlayerLine) -> bool:
-    if not line.game_id or row.get("game_id") is None:
-        return False
-    if str(row["game_id"]) != str(line.game_id):
-        return False
-    if line.player_id is None or row.get("player_id") is None:
-        return False
-    return int(row["player_id"]) == int(line.player_id)
-
-
-def _row_tip(
-    row: Mapping[str, Any], *, has_tip_column: bool, tips: Mapping[str, str]
-) -> str | None:
-    if has_tip_column and row.get("tip_time") not in (None, ""):
-        return normalize_tip_time(row["tip_time"])
-    game_id = row.get("game_id")
-    if game_id is not None and str(game_id) in tips:
-        return tips[str(game_id)]
-    return None
-
-
-def _score(
-    facts: tuple[Fact, ...], rows: Sequence[Mapping[str, Any]], min_season: int
-) -> ScoredCombo:
-    scope = scope_for(_columns_used(facts), min_season=min_season)
-    matched: list[Mapping[str, Any]] = []
-    for row in rows:
-        if scope.since_season is not None:
-            season = row.get("season")
-            if season is None or int(season) < scope.since_season:
-                continue
-        if all(fact.matches(row) for fact in facts):
-            matched.append(row)
-    players = {row["player_id"] for row in matched}
-    last = max(matched, key=_recency_key) if matched else None
-    return ScoredCombo(
-        facts=facts,
-        phrase=phrase(facts),
-        prior_games=len(matched),
-        prior_players=len(players),
-        last_date=_date_text(last["game_date"]) if last is not None else None,
-        last_player_name=str(last["player_name"]) if last is not None else None,
-        last_detail=_last_detail(last) if last is not None else None,
-        last_line=line_summary(last) if last is not None else None,
-        scope_since=scope.since_season,
-        match_seasons=tuple(int(row["season"]) for row in matched),
-    )
 
 
 def _recency_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -491,13 +1230,14 @@ def _recency_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def _last_detail(row: Mapping[str, Any]) -> str:
     parts: list[str] = []
-    matchup = row["matchup"]
+    matchup = row.get("matchup")
     if matchup:
         parts.append(str(matchup))
-    if str(row["season_type"]) == "playoffs":
+    if str(row.get("season_type") or "") == "playoffs":
         parts.append("playoffs")
-    if row["team_abbreviation"] and not matchup:
-        parts.append(str(row["team_abbreviation"]))
+    team = row.get("team_abbreviation")
+    if team and not matchup:
+        parts.append(str(team))
     return ", ".join(parts)
 
 
@@ -682,6 +1422,12 @@ def _fact_json(fact: Fact) -> dict[str, Any]:
     if fact.shape:
         payload["shape"] = fact.shape
         payload["categories"] = list(fact.columns)
+    if fact.kind == "rate":
+        payload["attempted"] = fact.attempt_column
+        payload["min_attempts"] = fact.min_attempts
+        payload["percent"] = fact.threshold
+    if fact.kind == "return":
+        payload["missed_team_games"] = fact.missed_games
     return payload
 
 
@@ -750,6 +1496,18 @@ def parse_line(payload: Mapping[str, Any]) -> PlayerLine:
     }
     tip_raw = payload.get("tip_time")
     tip_time = None if tip_raw in (None, "") else normalize_tip_time(tip_raw)
+    fgm = _optional_count(payload, "fgm")
+    fga = _optional_count(payload, "fga")
+    fta = _optional_count(payload, "fta")
+    tov = _optional_count(payload, "tov")
+    pf = _optional_count(payload, "pf")
+    minutes = _optional_count(payload, "min")
+    if minutes is None:
+        minutes = _optional_count(payload, "minutes")
+    plus_minus = _optional_signed(payload, "plus_minus")
+    oreb = _optional_count(payload, "oreb")
+    dreb = _optional_count(payload, "dreb")
+    season = _optional_count(payload, "season")
     player_id = payload.get("player_id")
     if player_id is not None:
         player_id = _require_count(player_id, "player_id")
@@ -765,6 +1523,16 @@ def parse_line(payload: Mapping[str, Any]) -> PlayerLine:
         matchup=_optional_text(payload.get("matchup")),
         season_type=_optional_text(payload.get("season_type")),
         tip_time=tip_time,
+        fgm=fgm,
+        fga=fga,
+        fta=fta,
+        tov=tov,
+        pf=pf,
+        minutes=minutes,
+        plus_minus=plus_minus,
+        oreb=oreb,
+        dreb=dreb,
+        season=season,
         **stats,
     )
 
@@ -773,6 +1541,21 @@ def _require_count(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
     return value
+
+
+def _optional_signed(payload: Mapping[str, Any], name: str) -> int | None:
+    if name not in payload or payload[name] is None:
+        return None
+    value = payload[name]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _optional_count(payload: Mapping[str, Any], name: str) -> int | None:
+    if name not in payload or payload[name] is None:
+        return None
+    return _require_count(payload[name], name)
 
 
 def _optional_text(value: object) -> str | None:
@@ -804,7 +1587,23 @@ def line_from_row(row: Mapping[str, Any]) -> PlayerLine:
         matchup=str(row["matchup"]) if row["matchup"] else None,
         season_type=str(row["season_type"]) if row["season_type"] else None,
         tip_time=tip_time,
+        fgm=_optional_stored_count(row, "fgm"),
+        fga=_optional_stored_count(row, "fga"),
+        fta=_optional_stored_count(row, "fta"),
+        tov=_optional_stored_count(row, "tov"),
+        pf=_optional_stored_count(row, "pf"),
+        minutes=_optional_stored_count(row, "min"),
+        plus_minus=_optional_stored_count(row, "plus_minus"),
+        oreb=_optional_stored_count(row, "oreb"),
+        dreb=_optional_stored_count(row, "dreb"),
+        season=_optional_stored_count(row, "season"),
     )
+
+
+def _optional_stored_count(row: Mapping[str, Any], column: str) -> int | None:
+    if column not in row or row[column] is None:
+        return None
+    return int(row[column])
 
 
 def _required_stat(row: Mapping[str, Any], column: str) -> int:
