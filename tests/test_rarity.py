@@ -280,9 +280,16 @@ class RarityTests(unittest.TestCase):
         self.assertEqual(code, 0)
         body = json.loads(buffer.getvalue())
         self.assertTrue(body["flag"])
+        self.assertEqual(body["decision"], "FLAG")
         self.assertEqual(body["claim"]["prior_games"], 0)
         self.assertEqual(body["claim"]["phrase"], "8 threes")
+        self.assertEqual(body["claim"]["scope"]["label"], "in this database")
+        self.assertFalse(body["claim"]["scope"]["nba_history"])
         self.assertEqual(body["history"]["counted_before"], "2010-01-01")
+        self.assertEqual(body["same_day"]["mode"], "before_date_only")
+        self.assertIn("were not counted", body["same_day"]["note"])
+        self.assertFalse(body["limits"]["play_by_play"])
+        self.assertFalse(body["limits"]["nba_history"])
 
 
 if __name__ == "__main__":

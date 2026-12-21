@@ -174,6 +174,107 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(gain_worth_it(9, 3))
         self.assertFalse(gain_worth_it(3, 2))
 
+    def test_null_does_not_count_as_zero(self) -> None:
+        zero = Fact(
+            key="stl>=0", kind="stat", threshold=0, label="0 steals", order=5, column="stl"
+        )
+        self.assertFalse(zero.matches({"stl": None}))
+        self.assertTrue(zero.matches({"stl": 0}))
+        five = Fact(
+            key="stl>=5", kind="stat", threshold=5, label="5 steals", order=5, column="stl"
+        )
+        self.assertFalse(five.matches({"stl": None}))
+        self.assertFalse(five.matches({"stl": 0}))
+        self.assertTrue(five.matches({"stl": 5}))
+        shape = Fact(
+            key="five-by-five",
+            kind="all",
+            threshold=5,
+            label="a five-by-five",
+            order=9,
+            columns=("pts", "reb", "ast", "stl", "blk"),
+            shape="five",
+        )
+        self.assertFalse(
+            shape.matches({"pts": 5, "reb": 5, "ast": 5, "stl": None, "blk": 5})
+        )
+        self.assertTrue(shape.matches({"pts": 5, "reb": 5, "ast": 5, "stl": 5, "blk": 5}))
+
+    def test_coverage_window_does_not_invent_rarity(self) -> None:
+        # Eighteen of the twenty 40-point games are outside the block window.
+        # Inside that window the pair is no rarer than 40 points, so the blocks
+        # are not part of the claim.
+        points = ScoredCombo(
+            facts=(Fact(key="pts>=40", kind="stat", threshold=40, label="40 points", order=0, column="pts"),),
+            phrase="40 points",
+            prior_games=20,
+            prior_players=10,
+            scope_since=None,
+            match_seasons=tuple([1965] * 18 + [1990, 1991]),
+        )
+        pair = ScoredCombo(
+            facts=(
+                Fact(key="pts>=40", kind="stat", threshold=40, label="40 points", order=0, column="pts"),
+                Fact(key="blk>=5", kind="stat", threshold=5, label="5 blocks", order=1, column="blk"),
+            ),
+            phrase="40 points and 5 blocks",
+            prior_games=2,
+            prior_players=2,
+            scope_since=1984,
+            match_seasons=(1990, 1991),
+        )
+        chosen = select_combo([points, pair], max_prior=25).chosen
+        assert chosen is not None
+        self.assertEqual(chosen.phrase, "40 points")
+
+    def test_window_change_alone_does_not_flag(self) -> None:
+        points = ScoredCombo(
+            facts=(Fact(key="pts>=40", kind="stat", threshold=40, label="40 points", order=0, column="pts"),),
+            phrase="40 points",
+            prior_games=100,
+            prior_players=40,
+            scope_since=None,
+            match_seasons=tuple([1965] * 98 + [1990, 1991]),
+        )
+        pair = ScoredCombo(
+            facts=(
+                Fact(key="pts>=40", kind="stat", threshold=40, label="40 points", order=0, column="pts"),
+                Fact(key="blk>=5", kind="stat", threshold=5, label="5 blocks", order=1, column="blk"),
+            ),
+            phrase="40 points and 5 blocks",
+            prior_games=2,
+            prior_players=2,
+            scope_since=1984,
+            match_seasons=(1990, 1991),
+        )
+        selection = select_combo([points, pair], max_prior=25)
+        self.assertIsNone(selection.chosen)
+        self.assertIn("coverage window", selection.skipped_reason or "")
+
+    def test_rare_pair_still_flags_when_the_short_line_is_common_inside_the_window(self) -> None:
+        points = ScoredCombo(
+            facts=(Fact(key="pts>=50", kind="stat", threshold=50, label="50 points", order=0, column="pts"),),
+            phrase="50 points",
+            prior_games=100,
+            prior_players=40,
+            scope_since=None,
+            match_seasons=tuple([1995] * 100),
+        )
+        pair = ScoredCombo(
+            facts=(
+                Fact(key="pts>=50", kind="stat", threshold=50, label="50 points", order=0, column="pts"),
+                Fact(key="blk>=10", kind="stat", threshold=10, label="10 blocks", order=1, column="blk"),
+            ),
+            phrase="50 points and 10 blocks",
+            prior_games=4,
+            prior_players=4,
+            scope_since=1984,
+            match_seasons=(1995, 1996, 1997, 1998),
+        )
+        chosen = select_combo([points, pair], max_prior=25).chosen
+        assert chosen is not None
+        self.assertEqual(chosen.phrase, "50 points and 10 blocks")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ Statigami checks an NBA player's box score against a local history of player-gam
 
 The database is the only authority for a claim like "first since." A later step can ask a language model to write the sentence. It does not get to decide the count, the number of players, or the date.
 
-This repository is the foundation. It loads history and checks one finished line. It does not watch live games, and it does not post anywhere.
+This repository loads a SQLite history and checks one line. It can also read a DuckDB history of the same shape and decide FLAG or SKIP for one live line. It does not watch live games, and it does not post anywhere.
 
 ## How a line is judged
 
@@ -21,9 +21,21 @@ The checker does this instead:
 
 An ordinary line, including a plain 30-point night or a plain triple-double in the modern league, produces no claim.
 
-Counts use games strictly before that player-game's date. Same-calendar-day games are not treated as earlier. A zero means zero rows in this database. It is not a claim about NBA games from before the loaded files, which start with the 1996-97 season.
+Counts use games strictly before that line's date. Same-calendar-day games are not counted unless the line has a tip time (`HH:MM` or `HH:MM:SS`, on the same clock as the other games). With a tip time, a same-day game counts only when its tip is earlier. If the history has no tip times, pass `same_day_tips` (a `game_id` to tip time) or the same-day games stay out, and the result says which of those it did. A missing tip time does not block the check.
 
-The fixed sentence template only fills in those query results. `check --format json` returns them as `claim`. A later writer has to keep `prior_games`, `prior_players`, `last_date`, and `last_player_name`.
+A missing historical stat is NULL, not zero. It does not meet a threshold. A stored 0 is a recorded zero.
+
+The history is not equally complete for every stat. The claim carries a scope the writer uses instead of "in NBA history":
+
+- Points are recorded across the file, so a points claim can say "in this database."
+- Rebounds, assists, and minutes are patchy in the 1950s and 1960s. A claim that uses rebounds or assists is scoped from 1970-71 when the file reaches back that far. Minutes are not one of the notable stats.
+- Steals and blocks are shaky before 1983-84. Those claims count 1983-84 and later.
+- Made threes start with the 1979-80 season.
+- There is no play-by-play in this database.
+
+If the file itself starts after the shaky years, the count uses the whole file. `scope.nba_history` stays false. A later manual check against the NBA Official Guide or Basketball-Reference can upgrade a claim. This checker does not scrape either.
+
+The fixed sentence template only fills in those query results. `check --format json` returns them as `claim`, including `scope` when the line is flagged. A later writer has to keep `prior_games`, `prior_players`, `last_date`, `last_player_name`, and the scope. The top-level `decision` is `FLAG` or `SKIP`.
 
 ## Free data
 
@@ -31,21 +43,44 @@ Historical player-game logs come from the public [SportsDataverse `nba_stats_pla
 
 The loader downloads the CSVs into `data/cache/` and builds `data/player_games.sqlite`. Neither is committed. `stats.nba.com` often blocks cloud and datacenter addresses, so the loader does not call it. Preseason and All-Star rows are left out. Play-in rows are kept when the files contain them.
 
-The history window is whatever seasons the release currently publishes, from 1996-97 forward. Steals, blocks, and threes are present for that whole window. Earlier decades, including the record book before 1996-97, are absent. Say "in this database," and keep the season span next to any "first" or "last time."
+The SQLite loader's window is whatever seasons that release currently publishes, from 1996-97 forward. A separate DuckDB file can hold the longer stitch (nbastats, Kaggle, and stats.nba.com). That file is not in this repo and is not downloaded by `load`. Say what the scope says, and keep the season span next to any "first" or "last time."
 
 ## Run it
 
-Python 3.11 or newer. The standard library is enough (`requirements.txt` installs nothing). From this directory, use `python` or `python3`:
+Python 3.11 or newer. The SQLite loader uses the standard library. Reading a DuckDB history needs `duckdb` (`pip install -r requirements.txt`). From this directory, use `python` or `python3`:
 
 ```bash
 python -m statigami load
 python -m statigami sample
 python -m statigami check --json examples/line.example.json
 python -m statigami check --player-name "PLAYER" --date YYYY-MM-DD
+python -m statigami check --db /path/to/nba_history.duckdb --json live.json
+python -m statigami check --db /path/to/nba_history.duckdb --json live.json --tip-time 19:30
 python -m unittest discover -s tests -v
 ```
 
-`load` rebuilds the SQLite file. Pass `--seasons 2016-2024` to load a shorter span, or `--refresh` to download the CSVs again. `sample` writes [examples/sample_run.md](examples/sample_run.md) from whatever is in the database and prints a one-line decision per case. `check` prints `FLAG` or `SKIP`. Exit code 0 means the check ran. The JSON field `flag` says whether the line was rare enough.
+A live line is the same JSON object as a finished line. `tip_time` is optional. From Python:
+
+```python
+from statigami.rarity import check_live_line
+
+result = check_live_line("/path/to/nba_history.duckdb", {
+    "player_name": "Player Name",
+    "game_date": "YYYY-MM-DD",
+    "pts": 0,
+    "reb": 0,
+    "ast": 0,
+    "stl": 0,
+    "blk": 0,
+    "fg3m": 0,
+    "ftm": 0,
+})
+result.decision  # "FLAG" or "SKIP"
+```
+
+Exit code 0 means the check ran. `result.flag` and the JSON field `flag` say whether the line was rare enough. The text output prints `FLAG` or `SKIP` with the chosen combination, earlier games, earlier players, and the last earlier player and date.
+
+`load` rebuilds the SQLite file. Pass `--seasons 2016-2024` to load a shorter span, or `--refresh` to download the CSVs again. It does not write the DuckDB file. `sample` writes [examples/sample_run.md](examples/sample_run.md) from whatever database `--db` opens and prints a one-line decision per case. `check` prints `FLAG` or `SKIP`.
 
 A line that is not in the database yet is a JSON object:
 
@@ -74,23 +109,24 @@ A line that is not in the database yet is a JSON object:
 statigami/__main__.py      load, check, and sample commands
 statigami/load_history.py  download the CSVs and fill SQLite
 statigami/notable.py       thresholds, combinations, and the "simple to say" rule
-statigami/rarity.py        database counts and the claim a later writer may use
+statigami/coverage.py      which seasons each stat can support
+statigami/rarity.py        database counts, scope, and the live FLAG/SKIP decision
 statigami/sample.py        the sample note
-statigami/db.py            schema
+statigami/db.py            SQLite schema and DuckDB reader
 tests/                     unit tests, no network and no bulk data
 examples/sample_run.md     what the checker did on a few real lines
 data/                      local cache and database, not committed
 ```
 
-A later live checker should fetch an in-progress box score and call `statigami.rarity.check_line`. It should not reimplement rarity. Live polling is not in this slice. Same-day games that have already finished are invisible to a date-only comparison, so a live poller will eventually want a tip time rather than a date.
+A later poller should fetch an in-progress box score and call `statigami.rarity.check_live_line`. It should not reimplement rarity. Live polling is not in this slice.
 
 ## Left for later
 
 - Polling live box scores during games.
 - Posting. No account, token, or credential belongs in this repo, and nothing here sends a post.
 - A website or a hosted service.
-- A language model writing the insight. The template sentence is only the numbers from the query.
-- History before 1996-97.
+- A language model writing the insight. The template sentence is only the numbers from the query. The model does not decide the claim.
+- A manual check against the NBA Official Guide or Basketball-Reference, which is what can upgrade a scoped count to "in NBA history."
 
 ## What a sample run flagged
 

@@ -48,6 +48,12 @@ CATEGORY_LABEL = {
     "blk": "blocks",
 }
 
+# NULL comparisons must not be added as booleans. A missing stat is not a
+# category that reached 10, and it must not wipe out the ones that did.
+DOUBLE_FIGURE_HITS = " + ".join(
+    f"(CASE WHEN {column} >= 10 THEN 1 ELSE 0 END)" for column in DOUBLE_CATEGORIES
+)
+
 ALLOWED_COLUMNS = frozenset({"pts", "reb", "ast", "stl", "blk", "fg3m", "ftm"})
 
 # A combination with more earlier games than this is too ordinary to say.
@@ -130,8 +136,8 @@ class Fact:
 
     def matches(self, row: Mapping[str, object]) -> bool:
         if self.kind == "stat":
-            return int(row[self.column]) >= self.threshold  # type: ignore[index]
-        return all(int(row[column]) >= self.threshold for column in self.columns)
+            return _reached(row[self.column], self.threshold)  # type: ignore[index]
+        return all(_reached(row[column], self.threshold) for column in self.columns)
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,11 @@ class ScoredCombo:
     last_player_name: str | None = None
     last_detail: str | None = None
     last_line: str | None = None
+    # Ending year of the coverage window this count used. None is the whole file.
+    scope_since: int | None = None
+    # Seasons of the games included in ``prior_games``. None means the caller
+    # did not record them, and comparisons fall back to ``prior_games``.
+    match_seasons: tuple[int, ...] | None = None
 
     @property
     def parts(self) -> int:
@@ -255,6 +266,17 @@ def phrase(facts: Sequence[Fact]) -> str:
     return join_words(bits)
 
 
+def _reached(value: object, threshold: int) -> bool:
+    """True when a stored stat meets the threshold.
+
+    NULL is missing, not zero. A threshold of 0 matches a recorded 0 and does
+    not match a NULL. Coercing NULL with ``value or 0`` would hide that.
+    """
+    if value is None:
+        return False
+    return int(value) >= threshold
+
+
 def gain_worth_it(simpler_games: int, richer_games: int) -> bool:
     """Whether a longer combination is rare enough to say instead of a shorter one.
 
@@ -289,7 +311,8 @@ def select_combo(
     rest, an extra stat is kept only when ``gain_worth_it`` says the drop in
     the historical count earns the extra words. That comparison is against the
     shorter claim that itself survives, not against a longer phrasing that was
-    already refused. Ties go to the shorter phrase.
+    already refused, and it uses the longer claim's coverage window when the
+    two counts do not cover the same seasons. Ties go to the shorter phrase.
     """
     if max_prior < 0:
         raise ValueError("max_prior must be zero or greater")
@@ -307,10 +330,22 @@ def select_combo(
         # Shorter lines are decided first, so a subset here is one we would say.
         subsets = [other for other in kept if _is_proper_subset(other, combo)]
         if subsets:
-            best = min(subsets, key=lambda other: (other.prior_games, other.parts, other.phrase))
-            if not gain_worth_it(best.prior_games, combo.prior_games):
-                dominated.append((combo, _dominate_reason(combo, best)))
+            best = min(
+                subsets,
+                key=lambda other: (_comparison_games(other, combo), other.parts, other.phrase),
+            )
+            baseline = _comparison_games(best, combo)
+            if not gain_worth_it(baseline, combo.prior_games):
+                dominated.append((combo, _dominate_reason(combo, best, baseline)))
                 continue
+        elif not _earns_narrow_window(combo, scored, max_prior):
+            wider = _window_baselines(combo, scored, max_prior)
+            best, baseline = min(
+                wider,
+                key=lambda item: (item[1], item[0].parts, item[0].phrase),
+            )
+            dominated.append((combo, _dominate_reason(combo, best, baseline)))
+            continue
         kept.append(combo)
     chosen = None
     reason = None
@@ -318,12 +353,18 @@ def select_combo(
         chosen = min(kept, key=lambda combo: (combo.prior_games, combo.parts, combo.phrase))
     elif not scored:
         reason = "No stat on this line clears a notable threshold."
-    else:
+    elif not eligible:
         rarest = min(scored, key=lambda combo: (combo.prior_games, combo.parts, combo.phrase))
         reason = (
             f"No combination is rare enough to flag. The rarest was "
             f"\"{rarest.phrase}\" with {rarest.prior_games} earlier games "
             f"(cutoff is {max_prior})."
+        )
+    else:
+        combo, why = dominated[0]
+        reason = (
+            "No combination is rare enough to flag. "
+            f'"{combo.phrase}" was not rarer, inside its coverage window, than a shorter line: {why}.'
         )
     return Selection(
         chosen=chosen,
@@ -334,22 +375,86 @@ def select_combo(
     )
 
 
-def _dominate_reason(combo: ScoredCombo, simpler: ScoredCombo) -> str:
-    if simpler.prior_games == combo.prior_games:
-        return (
-            f"same count as \"{simpler.phrase}\" "
-            f"({simpler.prior_games} earlier games)"
-        )
-    drop = simpler.prior_games - combo.prior_games
+def _comparison_games(simpler: ScoredCombo, richer: ScoredCombo) -> int:
+    """How many of the shorter line's games sit inside the longer line's window.
+
+    A steal claim starts in 1983-84. Points do not. Comparing the raw counts
+    would treat that cutoff as if the extra stat had made the line rarer.
+    """
+    floor = richer.scope_since
+    if floor is None:
+        return simpler.prior_games
+    if simpler.scope_since is not None and simpler.scope_since >= floor:
+        return simpler.prior_games
+    if simpler.match_seasons is None:
+        return simpler.prior_games
+    return sum(1 for season in simpler.match_seasons if season >= floor)
+
+
+def _narrower_scope(longer: ScoredCombo, shorter: ScoredCombo) -> bool:
+    if longer.scope_since is None:
+        return False
+    if shorter.scope_since is None:
+        return True
+    return longer.scope_since > shorter.scope_since
+
+
+def _window_baselines(
+    combo: ScoredCombo, scored: Sequence[ScoredCombo], max_prior: int
+) -> list[tuple[ScoredCombo, int]]:
+    """Shorter lines that would themselves be sayable inside this window."""
+    found: list[tuple[ScoredCombo, int]] = []
+    for other in scored:
+        if not _is_proper_subset(other, combo) or not _narrower_scope(combo, other):
+            continue
+        baseline = _comparison_games(other, combo)
+        if baseline <= max_prior:
+            found.append((other, baseline))
+    return found
+
+
+def _earns_narrow_window(
+    combo: ScoredCombo, scored: Sequence[ScoredCombo], max_prior: int
+) -> bool:
+    """Whether a longer line still earns its words when no shorter line survived.
+
+    A common all-time line must not block a pair that is genuinely rare. A
+    longer line does not earn the extra stat when, inside its own narrower
+    window, a shorter line is already under the cutoff and just as common.
+    """
+    baselines = _window_baselines(combo, scored, max_prior)
+    if not baselines:
+        return True
+    _best, baseline = min(baselines, key=lambda item: (item[1], item[0].parts, item[0].phrase))
+    return gain_worth_it(baseline, combo.prior_games)
+
+
+def _dominate_reason(
+    combo: ScoredCombo, simpler: ScoredCombo, simpler_games: int | None = None
+) -> str:
+    baseline = simpler.prior_games if simpler_games is None else simpler_games
+    window = ""
+    if simpler_games is not None and simpler_games != simpler.prior_games:
+        window = " inside this coverage window"
+    if baseline == combo.prior_games:
+        return f'same count as "{simpler.phrase}" ({baseline} earlier games{window})'
+    drop = baseline - combo.prior_games
     return (
-        f"{drop} fewer earlier games than \"{simpler.phrase}\" "
-        f"({simpler.prior_games} earlier), not enough of a drop to add another stat"
+        f'{drop} fewer earlier games than "{simpler.phrase}" '
+        f"({baseline} earlier{window}), not enough of a drop to add another stat"
     )
+
+
+def _shown_stat(value: object) -> str:
+    if value is None:
+        return "NA"
+    return str(int(value))
 
 
 def line_summary(row: Mapping[str, object]) -> str:
     return (
-        f"{int(row['pts'])} pts, {int(row['reb'])} reb, {int(row['ast'])} ast, "
-        f"{int(row['stl'])} stl, {int(row['blk'])} blk, {int(row['fg3m'])} threes, "
-        f"{int(row['ftm'])} FT"
+        f"{_shown_stat(row['pts'])} pts, {_shown_stat(row['reb'])} reb, "
+        f"{_shown_stat(row['ast'])} ast, {_shown_stat(row['stl'])} stl, "
+        f"{_shown_stat(row['blk'])} blk, {_shown_stat(row['fg3m'])} threes, "
+        f"{_shown_stat(row['ftm'])} FT"
     )

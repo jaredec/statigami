@@ -10,12 +10,20 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from statigami.db import connect
+from statigami.db import open_history
 from statigami.load_history import load_history, parse_season_spec
 from statigami.notable import DEFAULT_MAX_PARTS, DEFAULT_MAX_PRIOR_GAMES
-from statigami.rarity import check_line, format_json, format_text, load_line_from_db, parse_line
+from statigami.rarity import (
+    check_line,
+    format_json,
+    format_text,
+    load_line_from_db,
+    normalize_tip_time,
+    parse_line,
+)
 from statigami.sample import collect_cases, example_line_json, write_sample
 
 DEFAULT_DB = Path("data/player_games.sqlite")
@@ -24,7 +32,10 @@ DEFAULT_DB = Path("data/player_games.sqlite")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="statigami",
-        description="Check an NBA player-game against a local historical database.",
+        description=(
+            "Check an NBA player line against a local SQLite or DuckDB history. "
+            "Prints FLAG or SKIP. Does not poll live games or post."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -55,6 +66,14 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--player-id", type=int)
     check.add_argument("--game-id")
     check.add_argument("--format", choices=("text", "json"), default="text")
+    check.add_argument(
+        "--tip-time",
+        help=(
+            "Tip time HH:MM or HH:MM:SS, on the same clock as the history. "
+            "Same-day games count only when their tip is earlier. "
+            "Omit it and only games before the date count."
+        ),
+    )
     check.set_defaults(func=_cmd_check)
 
     sample = sub.add_parser("sample", help="Write a note of what a few real lines would flag")
@@ -87,7 +106,7 @@ def _add_db(parser: argparse.ArgumentParser) -> None:
         "--db",
         type=Path,
         default=DEFAULT_DB,
-        help=f"SQLite database (default: {DEFAULT_DB})",
+        help=f"SQLite database, or a DuckDB history ending in .duckdb (default: {DEFAULT_DB})",
     )
 
 
@@ -107,6 +126,10 @@ def _add_limits(parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_load(args: argparse.Namespace) -> int:
+    if args.db.suffix.lower() == ".duckdb":
+        raise ValueError(
+            "load writes the SQLite history. Point check --db at a DuckDB file to read one."
+        )
     seasons = parse_season_spec(args.seasons) if args.seasons else None
     load_history(
         args.db,
@@ -118,9 +141,11 @@ def _cmd_load(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    connection = connect(args.db, readonly=True)
+    connection = open_history(args.db)
     try:
         line = _line_from_args(args, connection)
+        if args.tip_time:
+            line = replace(line, tip_time=normalize_tip_time(args.tip_time))
         result = check_line(
             connection,
             line,
@@ -152,7 +177,7 @@ def _line_from_args(args: argparse.Namespace, connection):
 
 
 def _cmd_sample(args: argparse.Namespace) -> int:
-    connection = connect(args.db, readonly=True)
+    connection = open_history(args.db)
     try:
         cases = collect_cases(
             connection,

@@ -1,2 +1,3 @@
-# Statigami uses the Python 3.11+ standard library only.
-# There is nothing to install. Free historical files are downloaded by the loader.
+# The SQLite loader uses the Python 3.11+ standard library.
+# duckdb is required to read a DuckDB history file and to run the unit tests.
+duckdb==1.4.4

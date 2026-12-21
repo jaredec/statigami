@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from statigami.db import meta_value
-from statigami.notable import DEFAULT_MAX_PARTS, DEFAULT_MAX_PRIOR_GAMES
+from statigami.notable import DEFAULT_MAX_PARTS, DEFAULT_MAX_PRIOR_GAMES, DOUBLE_FIGURE_HITS
 from statigami.rarity import (
     CheckResult,
     base_rate_table,
@@ -53,9 +53,9 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent quadruple-double",
         "10 or more in at least four of points, rebounds, assists, steals, and blocks.",
-        """
+        f"""
         SELECT * FROM player_games
-        WHERE (pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10) >= 4
+        WHERE {DOUBLE_FIGURE_HITS} >= 4
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -93,13 +93,13 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent plain triple-double",
         "10–19 points, 10–14 rebounds, 10–14 assists, and nothing else notable. Expected to be ordinary.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE pts BETWEEN 10 AND 19
           AND reb BETWEEN 10 AND 14
           AND ast BETWEEN 10 AND 14
           AND stl < 5 AND blk < 5 AND fg3m < 8
-          AND (pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10) = 3
+          AND {DOUBLE_FIGURE_HITS} = 3
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -107,11 +107,11 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent bare 40-point game",
         "40–44 points with no other notable stat. A big night that may still be ordinary in the history.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE pts BETWEEN 40 AND 44
           AND reb < 15 AND ast < 15 AND stl < 5 AND blk < 5 AND fg3m < 8
-          AND (pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10) < 3
+          AND {DOUBLE_FIGURE_HITS} < 3
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,

@@ -11,13 +11,17 @@ import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, time
+from pathlib import Path
 from typing import Any
 
-from statigami.db import meta_value, require_games
+from statigami.coverage import PLAY_BY_PLAY_NOTE, Scope, format_season, scope_for
+from statigami.db import column_names, meta_value, open_history, require_games
 from statigami.notable import (
     ALLOWED_COLUMNS,
     DEFAULT_MAX_PARTS,
     DEFAULT_MAX_PRIOR_GAMES,
+    DOUBLE_FIGURE_HITS,
     REPORT_FLOORS,
     Fact,
     ScoredCombo,
@@ -47,6 +51,7 @@ class PlayerLine:
     team_abbreviation: str | None = None
     matchup: str | None = None
     season_type: str | None = None
+    tip_time: str | None = None
 
     def mapping(self) -> dict[str, int]:
         return {
@@ -79,6 +84,15 @@ class History:
 
 
 @dataclass(frozen=True)
+class SameDay:
+    """How games on the live line's date were treated. The check never blocks on this."""
+
+    mode: str
+    tip_time: str | None
+    note: str
+
+
+@dataclass(frozen=True)
 class CheckResult:
     line: PlayerLine
     facts: tuple[Fact, ...]
@@ -86,15 +100,16 @@ class CheckResult:
     selection: Selection
     history: History
     sentence: str | None
+    same_day: SameDay
+    scope: Scope | None = None
 
     @property
     def flag(self) -> bool:
         return self.selection.chosen is not None
 
-
-def format_season(end_year: int) -> str:
-    """1997 -> 1996-97. Season files are named by the ending year."""
-    return f"{end_year - 1}-{end_year % 100:02d}"
+    @property
+    def decision(self) -> str:
+        return "FLAG" if self.flag else "SKIP"
 
 
 def history_summary(connection: sqlite3.Connection) -> History:
@@ -109,15 +124,18 @@ def history_summary(connection: sqlite3.Connection) -> History:
         FROM player_games
         """
     ).fetchone()
-    attribution = meta_value(
-        connection,
-        "attribution",
-        "Data: SportsDataverse (sportsdataverse.org), CC BY 4.0.",
-    )
+    if "source" in column_names(connection):
+        default_attribution = (
+            "Rows in this file. Sources are labeled nbastats, kaggle, and nba_stats. "
+            "Counts are this file only."
+        )
+    else:
+        default_attribution = "Data: SportsDataverse (sportsdataverse.org), CC BY 4.0."
+    attribution = meta_value(connection, "attribution", default_attribution)
     return History(
         player_games=int(row["n"]),
-        min_date=str(row["min_date"]),
-        max_date=str(row["max_date"]),
+        min_date=_date_text(row["min_date"]),
+        max_date=_date_text(row["max_date"]),
         min_season=int(row["min_season"]),
         max_season=int(row["max_season"]),
         attribution=attribution,
@@ -131,40 +149,88 @@ def evidence_sentence(
     last_player: str | None,
     last_date: str | None,
     last_detail: str | None,
+    scope_label: str | None = None,
 ) -> str:
     """Template sentence. Every number and name comes from a query result."""
+    where = "in this database"
+    if scope_label and scope_label != "in this database":
+        where = f"in this database {scope_label}"
     if games == 0:
-        return f"No earlier game in this database has {spoken}."
+        return f"No earlier game {where} has {spoken}."
     detail = f" ({last_detail})" if last_detail else ""
     if games == 1 and last_player and last_date:
         return (
-            f"1 earlier game in this database has {spoken}: "
+            f"1 earlier game {where} has {spoken}: "
             f"{last_player} on {last_date}{detail}."
         )
     player_word = "player" if players == 1 else "players"
     text = (
         f"{games} earlier games by {players} {player_word} "
-        f"in this database have {spoken}"
+        f"{where} have {spoken}"
     )
     if last_player and last_date:
         text += f", most recently {last_player} on {last_date}{detail}"
     return text + "."
 
 
+def check_live_line(
+    history: str | Path | sqlite3.Connection | Any,
+    line: PlayerLine | Mapping[str, Any],
+    *,
+    max_prior: int = DEFAULT_MAX_PRIOR_GAMES,
+    max_parts: int = DEFAULT_MAX_PARTS,
+    same_day_tips: Mapping[str, str] | None = None,
+) -> CheckResult:
+    """Decide FLAG or SKIP for one live player line.
+
+    ``history`` is an open connection or a path to a SQLite or DuckDB
+    ``player_games`` file. The historical rows decide the claim. Nothing here
+    posts, polls a game feed, or asks a model whether the line is rare.
+
+    Pass ``tip_time`` on the line (``HH:MM`` or ``HH:MM:SS``, one shared clock)
+    to count same-day games that tipped earlier. Without it, only games before
+    ``game_date`` count, and the result says so. ``same_day_tips`` maps a
+    ``game_id`` to that game's tip when the history file has no tip column.
+    """
+    parsed = line if isinstance(line, PlayerLine) else parse_line(line)
+    if isinstance(history, (str, Path)):
+        connection = open_history(history)
+        try:
+            return check_line(
+                connection,
+                parsed,
+                max_prior=max_prior,
+                max_parts=max_parts,
+                same_day_tips=same_day_tips,
+            )
+        finally:
+            connection.close()
+    return check_line(
+        history,
+        parsed,
+        max_prior=max_prior,
+        max_parts=max_parts,
+        same_day_tips=same_day_tips,
+    )
+
+
 def check_line(
-    connection: sqlite3.Connection,
+    connection: Any,
     line: PlayerLine,
     *,
     max_prior: int = DEFAULT_MAX_PRIOR_GAMES,
     max_parts: int = DEFAULT_MAX_PARTS,
+    same_day_tips: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Score short combinations of a line's notable stats against earlier games.
 
-    A historical game counts when its date is strictly before ``line.game_date``.
-    Same-calendar-day games are left out: on a replay they are the same night,
-    not an earlier occurrence.
+    Games strictly before ``line.game_date`` count. Same-day games count only
+    when a tip time shows they started earlier. A missing historical stat is
+    not zero, and a patchy stat narrows the scope instead of saying "in NBA
+    history."
     """
     history = history_summary(connection)
+    same_day, include_same_day = _same_day_plan(connection, line, same_day_tips)
     facts = facts_for_line(line.mapping())
     if not facts:
         selection = select_combo((), max_prior=max_prior)
@@ -175,15 +241,26 @@ def check_line(
             selection=selection,
             history=history,
             sentence=None,
+            same_day=same_day,
+            scope=None,
         )
-    rows = _candidate_rows(connection, facts, line.game_date)
+    rows = _candidate_rows(
+        connection,
+        facts,
+        line,
+        include_same_day=include_same_day,
+        same_day_tips=same_day_tips,
+    )
     scored = tuple(
-        _score(combo, rows) for combo in combinations(facts, max_parts=max_parts)
+        _score(combo, rows, history.min_season)
+        for combo in combinations(facts, max_parts=max_parts)
     )
     selection = select_combo(scored, max_prior=max_prior)
     sentence = None
+    scope = None
     chosen = selection.chosen
     if chosen is not None:
+        scope = scope_for(_columns_used(chosen.facts), min_season=history.min_season)
         sentence = evidence_sentence(
             chosen.phrase,
             chosen.prior_games,
@@ -191,6 +268,7 @@ def check_line(
             chosen.last_player_name,
             chosen.last_date,
             chosen.last_detail,
+            scope.label,
         )
     return CheckResult(
         line=line,
@@ -199,42 +277,216 @@ def check_line(
         selection=selection,
         history=history,
         sentence=sentence,
+        same_day=same_day,
+        scope=scope,
+    )
+
+
+def _columns_used(facts: Sequence[Fact]) -> tuple[str, ...]:
+    found: list[str] = []
+    for fact in facts:
+        if fact.column and fact.column not in found:
+            found.append(fact.column)
+        for column in fact.columns:
+            if column not in found:
+                found.append(column)
+    return tuple(found)
+
+
+def _same_day_plan(
+    connection: Any,
+    line: PlayerLine,
+    same_day_tips: Mapping[str, str] | None,
+) -> tuple[SameDay, bool]:
+    tips = _normalize_tip_map(same_day_tips)
+    has_column = "tip_time" in column_names(connection)
+    if line.tip_time is None:
+        if tips:
+            raise ValueError(
+                "same_day_tips was provided, but the live line has no tip_time to compare them with."
+            )
+        return (
+            SameDay(
+                mode="before_date_only",
+                tip_time=None,
+                note=(
+                    f"No tip time was provided, so games on {line.game_date} were not counted. "
+                    "Only games before that date were compared."
+                ),
+            ),
+            False,
+        )
+    if not has_column and not tips:
+        return (
+            SameDay(
+                mode="tip_without_history_times",
+                tip_time=line.tip_time,
+                note=(
+                    f"A tip time ({line.tip_time}) was provided, but this history has no tip times "
+                    f"for other games, so games on {line.game_date} were not counted. "
+                    "Only games before that date were compared."
+                ),
+            ),
+            False,
+        )
+    return (
+        SameDay(
+            mode="earlier_tip",
+            tip_time=line.tip_time,
+            note=(
+                f"Games on {line.game_date} count only when their tip time is earlier than "
+                f"{line.tip_time}. Same-day games with no tip time were not counted."
+            ),
+        ),
+        True,
     )
 
 
 def _candidate_rows(
-    connection: sqlite3.Connection, facts: Sequence[Fact], before_date: str
-) -> list[sqlite3.Row]:
+    connection: Any,
+    facts: Sequence[Fact],
+    line: PlayerLine,
+    *,
+    include_same_day: bool,
+    same_day_tips: Mapping[str, str] | None,
+) -> list[dict[str, Any]]:
     clauses: list[str] = []
-    params: list[object] = [before_date]
+    params: list[object] = []
+    names = column_names(connection)
+    selected = [
+        "player_id",
+        "player_name",
+        "team_abbreviation",
+        "game_id",
+        "game_date",
+        "season",
+        "season_type",
+        "matchup",
+        "pts",
+        "reb",
+        "ast",
+        "stl",
+        "blk",
+        "fg3m",
+        "ftm",
+    ]
+    if "tip_time" in names:
+        selected.append("tip_time")
+    if include_same_day:
+        date_sql = "(game_date < ? OR game_date = ?)"
+        params.extend((line.game_date, line.game_date))
+    else:
+        date_sql = "game_date < ?"
+        params.append(line.game_date)
     for fact in facts:
         clause, fact_params = fact.sql()
         clauses.append(clause)
         params.extend(fact_params)
     sql = f"""
-        SELECT player_id, player_name, team_abbreviation, game_id, game_date,
-               season_type, matchup, pts, reb, ast, stl, blk, fg3m, ftm
+        SELECT {", ".join(selected)}
         FROM player_games
-        WHERE game_date < ?
+        WHERE {date_sql}
           AND ({" OR ".join(clauses)})
     """
-    return list(connection.execute(sql, params))
+    rows = _mapping_rows(connection.execute(sql, params))
+    tips = _normalize_tip_map(same_day_tips)
+    has_tip_column = "tip_time" in names
+    return [
+        row
+        for row in rows
+        if _is_earlier(row, line, has_tip_column=has_tip_column, tips=tips)
+    ]
 
 
-def _score(facts: tuple[Fact, ...], rows: Sequence[Mapping[str, Any]]) -> ScoredCombo:
-    matched = [row for row in rows if all(fact.matches(row) for fact in facts)]
+def _mapping_rows(cursor: Any) -> list[dict[str, Any]]:
+    fetched = cursor.fetchall()
+    rows: list[dict[str, Any]] = []
+    for row in fetched:
+        if isinstance(row, dict):
+            rows.append(row)
+            continue
+        rows.append({key: row[key] for key in row.keys()})
+    return rows
+
+
+def _is_earlier(
+    row: Mapping[str, Any],
+    line: PlayerLine,
+    *,
+    has_tip_column: bool,
+    tips: Mapping[str, str],
+) -> bool:
+    row_date = _date_text(row["game_date"])
+    if row_date < line.game_date:
+        return True
+    if row_date > line.game_date:
+        return False
+    if _same_player_game(row, line):
+        return False
+    tip = _row_tip(row, has_tip_column=has_tip_column, tips=tips)
+    if tip is None or line.tip_time is None:
+        return False
+    return tip < line.tip_time
+
+
+def _same_player_game(row: Mapping[str, Any], line: PlayerLine) -> bool:
+    if not line.game_id or row.get("game_id") is None:
+        return False
+    if str(row["game_id"]) != str(line.game_id):
+        return False
+    if line.player_id is None or row.get("player_id") is None:
+        return False
+    return int(row["player_id"]) == int(line.player_id)
+
+
+def _row_tip(
+    row: Mapping[str, Any], *, has_tip_column: bool, tips: Mapping[str, str]
+) -> str | None:
+    if has_tip_column and row.get("tip_time") not in (None, ""):
+        return normalize_tip_time(row["tip_time"])
+    game_id = row.get("game_id")
+    if game_id is not None and str(game_id) in tips:
+        return tips[str(game_id)]
+    return None
+
+
+def _score(
+    facts: tuple[Fact, ...], rows: Sequence[Mapping[str, Any]], min_season: int
+) -> ScoredCombo:
+    scope = scope_for(_columns_used(facts), min_season=min_season)
+    matched: list[Mapping[str, Any]] = []
+    for row in rows:
+        if scope.since_season is not None:
+            season = row.get("season")
+            if season is None or int(season) < scope.since_season:
+                continue
+        if all(fact.matches(row) for fact in facts):
+            matched.append(row)
     players = {row["player_id"] for row in matched}
-    last = max(matched, key=lambda row: (row["game_date"], row["game_id"])) if matched else None
+    last = max(matched, key=_recency_key) if matched else None
     return ScoredCombo(
         facts=facts,
         phrase=phrase(facts),
         prior_games=len(matched),
         prior_players=len(players),
-        last_date=str(last["game_date"]) if last is not None else None,
+        last_date=_date_text(last["game_date"]) if last is not None else None,
         last_player_name=str(last["player_name"]) if last is not None else None,
         last_detail=_last_detail(last) if last is not None else None,
         last_line=line_summary(last) if last is not None else None,
+        scope_since=scope.since_season,
+        match_seasons=tuple(int(row["season"]) for row in matched),
     )
+
+
+def _recency_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    tip = row.get("tip_time") or ""
+    if tip:
+        try:
+            tip = normalize_tip_time(tip)
+        except ValueError:
+            tip = str(tip)
+    game_id = "" if row.get("game_id") is None else str(row["game_id"])
+    return (_date_text(row["game_date"]), str(tip), game_id)
 
 
 def _last_detail(row: Mapping[str, Any]) -> str:
@@ -277,10 +529,10 @@ def base_rate_table(connection: sqlite3.Connection) -> list[tuple[str, int, int]
         rows.append((stat_label(column, threshold), games, players))
     shape_sql = {
         "a triple-double (10+ in any 3 of points, rebounds, assists, steals, blocks)": (
-            "(pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10) >= 3"
+            f"{DOUBLE_FIGURE_HITS} >= 3"
         ),
         "a quadruple-double (10+ in any 4 of those)": (
-            "(pts >= 10) + (reb >= 10) + (ast >= 10) + (stl >= 10) + (blk >= 10) >= 4"
+            f"{DOUBLE_FIGURE_HITS} >= 4"
         ),
         "a five-by-five (5+ in all five)": (
             "pts >= 5 AND reb >= 5 AND ast >= 5 AND stl >= 5 AND blk >= 5"
@@ -327,9 +579,12 @@ def format_text(result: CheckResult) -> str:
         else:
             lines.append("most recent earlier game: none")
         lines.append(f"sentence: {result.sentence}")
+        if result.scope is not None:
+            lines.append(f"Scope: {result.scope.label}. {result.scope.note}")
     lines.append("")
     lines.append(f"History: {result.history.span}.")
-    lines.append(f"Counted games before {line.game_date} only.")
+    lines.append(result.same_day.note)
+    lines.append(PLAY_BY_PLAY_NOTE)
     lines.append(result.history.attribution)
     audit = _audit_lines(result)
     if audit:
@@ -382,8 +637,10 @@ def result_to_json(result: CheckResult) -> dict[str, Any]:
             "last_line": chosen.last_line,
             "sentence": result.sentence,
             "thresholds": [_fact_json(fact) for fact in chosen.facts],
+            "scope": None if result.scope is None else result.scope.to_json(),
         }
     return {
+        "decision": result.decision,
         "flag": result.flag,
         "player_name": result.line.player_name,
         "game_date": result.line.game_date,
@@ -399,6 +656,16 @@ def result_to_json(result: CheckResult) -> dict[str, Any]:
             "max_season": format_season(result.history.max_season),
             "counted_before": result.line.game_date,
             "attribution": result.history.attribution,
+        },
+        "same_day": {
+            "mode": result.same_day.mode,
+            "tip_time": result.same_day.tip_time,
+            "note": result.same_day.note,
+        },
+        "limits": {
+            "nba_history": False,
+            "play_by_play": False,
+            "note": PLAY_BY_PLAY_NOTE,
         },
         "audit": _audit_json(result),
     }
@@ -446,6 +713,11 @@ def _audit_json(result: CheckResult) -> list[dict[str, Any]]:
                 "last_date": combo.last_date,
                 "last_player_name": combo.last_player_name,
                 "status": _status(result, combo),
+                "scope": (
+                    f"since {format_season(combo.scope_since)}"
+                    if combo.scope_since
+                    else "in this database"
+                ),
             }
         )
     return payload
@@ -476,6 +748,8 @@ def parse_line(payload: Mapping[str, Any]) -> PlayerLine:
         key: _require_count(payload[key], key)
         for key in ("pts", "reb", "ast", "stl", "blk", "fg3m", "ftm")
     }
+    tip_raw = payload.get("tip_time")
+    tip_time = None if tip_raw in (None, "") else normalize_tip_time(tip_raw)
     player_id = payload.get("player_id")
     if player_id is not None:
         player_id = _require_count(player_id, "player_id")
@@ -490,6 +764,7 @@ def parse_line(payload: Mapping[str, Any]) -> PlayerLine:
         team_abbreviation=_optional_text(payload.get("team_abbreviation")),
         matchup=_optional_text(payload.get("matchup")),
         season_type=_optional_text(payload.get("season_type")),
+        tip_time=tip_time,
         **stats,
     )
 
@@ -510,22 +785,73 @@ def _optional_text(value: object) -> str | None:
 
 
 def line_from_row(row: Mapping[str, Any]) -> PlayerLine:
+    tip_time = None
+    if "tip_time" in row and row["tip_time"] not in (None, ""):
+        tip_time = normalize_tip_time(row["tip_time"])
     return PlayerLine(
         player_name=str(row["player_name"]),
-        game_date=str(row["game_date"]),
-        pts=int(row["pts"]),
-        reb=int(row["reb"]),
-        ast=int(row["ast"]),
-        stl=int(row["stl"]),
-        blk=int(row["blk"]),
-        fg3m=int(row["fg3m"]),
-        ftm=int(row["ftm"]),
+        game_date=_date_text(row["game_date"]),
+        pts=_required_stat(row, "pts"),
+        reb=_required_stat(row, "reb"),
+        ast=_required_stat(row, "ast"),
+        stl=_required_stat(row, "stl"),
+        blk=_required_stat(row, "blk"),
+        fg3m=_required_stat(row, "fg3m"),
+        ftm=_required_stat(row, "ftm"),
         player_id=int(row["player_id"]) if row["player_id"] is not None else None,
         game_id=str(row["game_id"]) if row["game_id"] is not None else None,
         team_abbreviation=str(row["team_abbreviation"]) if row["team_abbreviation"] else None,
         matchup=str(row["matchup"]) if row["matchup"] else None,
         season_type=str(row["season_type"]) if row["season_type"] else None,
+        tip_time=tip_time,
     )
+
+
+def _required_stat(row: Mapping[str, Any], column: str) -> int:
+    value = row[column]
+    if value is None:
+        raise ValueError(
+            f"The stored player-game has no {column}. "
+            "A missing stat is not zero, so this row cannot be checked as a line."
+        )
+    return int(value)
+
+
+def normalize_tip_time(value: object) -> str:
+    """Return ``HH:MM:SS``. Times are compared as text, so they must share one clock."""
+    if isinstance(value, datetime):
+        value = value.time()
+    if isinstance(value, time):
+        return value.strftime("%H:%M:%S")
+    if not isinstance(value, str):
+        raise ValueError("tip_time must be HH:MM or HH:MM:SS")
+    text = value.strip()
+    parts = text.split(":")
+    if len(parts) == 2:
+        parts.append("00")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        raise ValueError("tip_time must be HH:MM or HH:MM:SS")
+    hour, minute, second = (int(part) for part in parts)
+    if hour > 23 or minute > 59 or second > 59:
+        raise ValueError("tip_time must be a 24-hour time")
+    return f"{hour:02d}:{minute:02d}:{second:02d}"
+
+
+def _normalize_tip_map(tips: Mapping[str, str] | None) -> dict[str, str]:
+    if not tips:
+        return {}
+    return {str(game_id): normalize_tip_time(tip) for game_id, tip in tips.items()}
+
+
+def _date_text(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value)
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return text
 
 
 def load_line_from_db(

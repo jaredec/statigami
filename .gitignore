@@ -12,3 +12,5 @@ data/
 *.sqlite-journal
 *.sqlite.partial
 *.sqlite.partial-journal
+*.duckdb
+*.duckdb.wal
