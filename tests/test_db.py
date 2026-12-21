@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-from statigami.db import readonly_sqlite_uri
+import tempfile
+from pathlib import Path
+
+from statigami.db import _looks_like_duckdb, readonly_sqlite_uri
 
 
 class ReadonlyUriTests(unittest.TestCase):
@@ -25,6 +28,15 @@ class ReadonlyUriTests(unittest.TestCase):
         self.assertTrue(uri.startswith("file:///C:/"))
         self.assertIn("My%20Games", uri)
         self.assertTrue(uri.endswith("?mode=ro"))
+
+    def test_duckdb_probe_reads_the_header_only(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "history.bin"
+        path.write_bytes(b"xxDUCKyyyyyyyy" + b"\x00" * 64)
+        self.assertTrue(_looks_like_duckdb(path))
+        path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
+        self.assertFalse(_looks_like_duckdb(path))
 
 
 if __name__ == "__main__":

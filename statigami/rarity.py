@@ -11,7 +11,7 @@ import itertools
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -231,6 +231,8 @@ def check_live_line(
     ``game_id`` to that game's tip when the history file has no tip column.
     """
     parsed = line if isinstance(line, PlayerLine) else parse_line(line)
+    if parsed.tip_time:
+        parsed = replace(parsed, tip_time=normalize_tip_time(parsed.tip_time))
     if isinstance(history, (str, Path)):
         connection = open_history(history)
         try:
@@ -393,18 +395,29 @@ def _score_table_combo(
     seasons: tuple[int, ...] | None = None
     if games:
         selected = [column for column in _BOX if column in names]
+        if "tip_time" in names and "tip_time" not in selected:
+            selected.append("tip_time")
+        order = "game_date DESC, game_id DESC"
+        if "tip_time" in names:
+            order = "game_date DESC, tip_time DESC, game_id DESC"
         last = _as_dict(
             connection.execute(
                 f"""
                 SELECT {", ".join(selected)}
                 FROM player_games
                 WHERE {where}
-                ORDER BY game_date DESC, game_id DESC
+                ORDER BY {order}
                 LIMIT 1
                 """,
                 params,
             ).fetchone()
         )
+        same_day_last = _latest_same_day_match(
+            connection, selected, fact_sql, fact_params, scope_sql, scope_params,
+            line, include_same_day, names, same_day_tips,
+        )
+        if same_day_last is not None:
+            last = same_day_last
         if games <= 400:
             grouped = connection.execute(
                 f"SELECT season, COUNT(*) AS n FROM player_games WHERE {where} GROUP BY season",
@@ -506,6 +519,65 @@ def _pack(
         scope_since=scope.since_season,
         match_seasons=seasons,
     )
+
+
+def _latest_same_day_match(
+    connection: Any,
+    selected: list[str],
+    fact_sql: str,
+    fact_params: list[object],
+    scope_sql: str,
+    scope_params: list[object],
+    line: PlayerLine,
+    include_same_day: bool,
+    names: set[str],
+    same_day_tips: Mapping[str, str] | None,
+) -> dict[str, Any] | None:
+    """The latest same-day game that tipped before this line, if one matches."""
+    if not include_same_day or not line.tip_time:
+        return None
+    tips = _normalize_tip_map(same_day_tips)
+    extra = ""
+    params: list[object] = [line.game_date]
+    if "tip_time" in names:
+        extra = "AND tip_time IS NOT NULL AND tip_time < ?"
+        params.append(line.tip_time)
+    elif tips:
+        earlier = [game_id for game_id, tip in tips.items() if tip < line.tip_time]
+        if not earlier:
+            return None
+        marks = ", ".join("?" for _ in earlier)
+        extra = f"AND game_id IN ({marks})"
+        params.extend(earlier)
+    else:
+        return None
+    if line.player_id is not None and line.game_id:
+        extra += " AND NOT (player_id = ? AND game_id = ?)"
+        params.extend([line.player_id, line.game_id])
+    where = " AND ".join(
+        part for part in (f"game_date = ? {extra}", scope_sql, fact_sql) if part
+    )
+    params.extend(scope_params)
+    params.extend(fact_params)
+    rows = _mapping_rows(
+        connection.execute(
+            f"SELECT {', '.join(selected)} FROM player_games WHERE {where}",
+            params,
+        )
+    )
+    if not rows:
+        return None
+
+    def _tip_of(row: Mapping[str, Any]) -> str:
+        stored = row.get("tip_time")
+        if stored not in (None, ""):
+            try:
+                return normalize_tip_time(stored)
+            except ValueError:
+                return str(stored)
+        return tips.get(str(row.get("game_id")), "")
+
+    return max(rows, key=lambda row: (_tip_of(row), str(row.get("game_id") or "")))
 
 
 def _earlier_sql(
@@ -1253,9 +1325,11 @@ def base_rate_table(connection: sqlite3.Connection) -> list[tuple[str, int, int]
         )
     sql = "SELECT " + ", ".join(select_bits) + " FROM player_games"
     totals = connection.execute(sql).fetchone()
+    # sqlite3.Row supports indexes. A DuckDB row here is a dict, in select order.
+    total_values = list(totals.values()) if isinstance(totals, dict) else [totals[index] for index in range(len(REPORT_FLOORS))]
     rows: list[tuple[str, int, int]] = []
     for index, (column, threshold) in enumerate(REPORT_FLOORS):
-        games = int(totals[index])
+        games = int(total_values[index] or 0)
         players = int(
             connection.execute(
                 f"""
@@ -1567,9 +1641,17 @@ def _optional_text(value: object) -> str | None:
     return text or None
 
 
+def _row_columns(row: Mapping[str, Any]) -> set[str]:
+    """Column names. ``sqlite3.Row`` treats ``in`` as a value search, not a name search."""
+    if hasattr(row, "keys"):
+        return set(row.keys())
+    return set(row)
+
+
 def line_from_row(row: Mapping[str, Any]) -> PlayerLine:
+    columns = _row_columns(row)
     tip_time = None
-    if "tip_time" in row and row["tip_time"] not in (None, ""):
+    if "tip_time" in columns and row["tip_time"] not in (None, ""):
         tip_time = normalize_tip_time(row["tip_time"])
     return PlayerLine(
         player_name=str(row["player_name"]),
@@ -1601,7 +1683,7 @@ def line_from_row(row: Mapping[str, Any]) -> PlayerLine:
 
 
 def _optional_stored_count(row: Mapping[str, Any], column: str) -> int | None:
-    if column not in row or row[column] is None:
+    if column not in _row_columns(row) or row[column] is None:
         return None
     return int(row[column])
 

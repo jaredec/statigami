@@ -20,14 +20,23 @@ from statigami.rarity import (
     line_summary,
 )
 
+# A stored line can be checked only when the box-score columns are present.
+# DuckDB sorts NULL before every number in DESC, so a missing cell would
+# otherwise come back as the "most" of that stat.
+_PRESENT = (
+    "pts IS NOT NULL AND reb IS NOT NULL AND ast IS NOT NULL "
+    "AND stl IS NOT NULL AND blk IS NOT NULL AND fg3m IS NOT NULL AND ftm IS NOT NULL"
+)
+
 # Recent lines are ordered newest-first so they resemble a live check.
 # Extremes are replays of the night they happened.
 CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Highest point total",
         "Replay of the highest-scoring player-game in the loaded history.",
-        """
+        f"""
         SELECT * FROM player_games
+        WHERE {_PRESENT}
         ORDER BY pts DESC, game_date, game_id
         LIMIT 1
         """,
@@ -35,8 +44,9 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most threes",
         "Replay of the player-game with the most made threes.",
-        """
+        f"""
         SELECT * FROM player_games
+        WHERE {_PRESENT}
         ORDER BY fg3m DESC, pts DESC, game_date, game_id
         LIMIT 1
         """,
@@ -44,8 +54,9 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most blocks",
         "Replay of the player-game with the most blocks.",
-        """
+        f"""
         SELECT * FROM player_games
+        WHERE {_PRESENT}
         ORDER BY blk DESC, pts DESC, game_date, game_id
         LIMIT 1
         """,
@@ -56,6 +67,7 @@ CASES: tuple[tuple[str, str, str], ...] = (
         f"""
         SELECT * FROM player_games
         WHERE {DOUBLE_FIGURE_HITS} >= 4
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -63,9 +75,10 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent 50-point game",
         "A modern scoring night, checked the way a live run would check it.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE pts >= 50
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -73,9 +86,10 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent 40-point triple-double",
         "40 points with a points, rebounds, and assists triple-double.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE pts >= 40 AND reb >= 10 AND ast >= 10
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -83,9 +97,10 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent 5-steal, 5-block game",
         "A defensive combination, if the history contains one.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE stl >= 5 AND blk >= 5
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -100,6 +115,7 @@ CASES: tuple[tuple[str, str, str], ...] = (
           AND ast BETWEEN 10 AND 14
           AND stl < 5 AND blk < 5 AND fg3m < 8
           AND {DOUBLE_FIGURE_HITS} = 3
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -112,6 +128,7 @@ CASES: tuple[tuple[str, str, str], ...] = (
         WHERE pts BETWEEN 40 AND 44
           AND reb < 15 AND ast < 15 AND stl < 5 AND blk < 5 AND fg3m < 8
           AND {DOUBLE_FIGURE_HITS} < 3
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -119,7 +136,7 @@ CASES: tuple[tuple[str, str, str], ...] = (
     (
         "Most recent ordinary line",
         "A routine box score that should clear no notable threshold.",
-        """
+        f"""
         SELECT * FROM player_games
         WHERE pts BETWEEN 18 AND 24
           AND reb BETWEEN 3 AND 7
@@ -127,6 +144,7 @@ CASES: tuple[tuple[str, str, str], ...] = (
           AND stl <= 2 AND blk <= 1 AND fg3m BETWEEN 1 AND 3
           AND min >= 20
           AND season_type = 'regular-season'
+          AND {_PRESENT}
         ORDER BY game_date DESC, game_id DESC
         LIMIT 1
         """,
@@ -154,9 +172,14 @@ def collect_cases(
         if row is None:
             collected.append(SampleCase(title=title, blurb=blurb, result=None, missing=True))
             continue
+        try:
+            checked = line_from_row(row)
+        except ValueError:
+            collected.append(SampleCase(title=title, blurb=blurb, result=None, missing=True))
+            continue
         result = check_line(
             connection,
-            line_from_row(row),
+            checked,
             max_prior=max_prior,
             max_parts=max_parts,
         )

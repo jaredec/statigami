@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 from statigami.coverage import RELIABLE_SINCE, scope_for
-from statigami.db import connect
-from statigami.rarity import check_live_line, season_ending_year
+from statigami.db import connect, open_history
+from statigami.rarity import PlayerLine, base_rate_table, check_live_line, line_from_row, season_ending_year
 
 
 BASE_COLUMNS = (
@@ -508,6 +508,48 @@ class SameDayTests(HistoryCase):
         self.assertEqual(chosen.prior_games, 1)
         self.assertEqual(chosen.last_player_name, "Early Tip")
 
+    def test_later_same_day_tip_is_the_most_recent_match(self) -> None:
+        connection = self.open_sqlite(
+            [
+                game(
+                    player_id=1,
+                    player_name="Early Id",
+                    game_id="g-z",
+                    game_date="2026-12-21",
+                    season=2027,
+                    blk=12,
+                ),
+                game(
+                    player_id=2,
+                    player_name="Later Tip",
+                    game_id="g-a",
+                    game_date="2026-12-21",
+                    season=2027,
+                    blk=12,
+                ),
+            ]
+        )
+        result = check_live_line(
+            connection,
+            PlayerLine(
+                player_name="Live",
+                game_date="2026-12-21",
+                pts=10,
+                reb=2,
+                ast=2,
+                stl=0,
+                blk=12,
+                fg3m=0,
+                ftm=0,
+                tip_time="9:30",
+            ),
+            same_day_tips={"g-z": "08:00", "g-a": "09:00"},
+        )
+        chosen = result.selection.chosen
+        assert chosen is not None
+        self.assertEqual(result.same_day.tip_time, "09:30:00")
+        self.assertEqual(chosen.last_player_name, "Later Tip")
+
 
 class DuckDBHistoryTests(unittest.TestCase):
     def test_live_line_reads_a_duckdb_file(self) -> None:
@@ -593,12 +635,41 @@ class DuckDBHistoryTests(unittest.TestCase):
         self.assertIn("points", points.selection.chosen.phrase)
         self.assertEqual(points.selection.chosen.last_player_name, "Null Player")
         self.assertIn("nba_stats", blocks.history.attribution)
+        history = open_history(path)
+        try:
+            rates = base_rate_table(history)
+        finally:
+            history.close()
+        self.assertTrue(any(label.startswith("30 ") for label, _games, _players in rates))
 
     def test_missing_duckdb_file_is_an_error(self) -> None:
         missing = Path(tempfile.mkdtemp()) / "absent.duckdb"
         with self.assertRaises(FileNotFoundError):
             check_live_line(missing, live(pts=40))
         self.assertFalse(missing.exists())
+
+
+class StoredLineTests(HistoryCase):
+    def test_sqlite_row_keeps_tip_time_and_makes(self) -> None:
+        connection = self.open_sqlite(
+            [
+                game(
+                    player_id=9,
+                    player_name="Stored",
+                    game_id="g-stored",
+                    game_date="2026-12-21",
+                    fgm=23,
+                    fga=38,
+                    tip_time="9:05",
+                )
+            ],
+            tip_column=True,
+        )
+        row = connection.execute("SELECT * FROM player_games").fetchone()
+        loaded = line_from_row(row)
+        self.assertEqual(loaded.tip_time, "09:05:00")
+        self.assertEqual(loaded.fgm, 23)
+        self.assertEqual(loaded.fga, 38)
 
 
 class CoverageRuleTests(unittest.TestCase):

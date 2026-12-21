@@ -137,7 +137,8 @@ def _looks_like_duckdb(path: Path) -> bool:
     if not path.is_file():
         return False
     try:
-        header = path.read_bytes()[:16]
+        with path.open("rb") as handle:
+            header = handle.read(16)
     except OSError:
         return False
     return b"DUCK" in header
