@@ -142,7 +142,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual((item.wording, item.check_first), ("first in NBA history", None))
         item = find(flags(history(start), game("2015-01-01", blk=12)), "12+ blocks")
         self.assertEqual(item.wording, "first in NBA history (steals and blocks tracked since 1973-74)")
-        self.assertIsNotNone(item.check_first)
+        self.assertIsNone(item.check_first)
         item = find(flags(history(game("2010-01-01", season=2010)), game("2015-01-01", pts=82)), "80+ points")
         self.assertNotIn("history", item.wording)
 
@@ -182,6 +182,46 @@ class ScanTests(unittest.TestCase):
         self.assertIn("12 blocks", claims)
         self.assertIn("55+ points, 15+ rebounds and 15+ assists", claims)
         self.assertIn("50 points", {i.claim for i in flags(past, game("2015-01-01", pts=50))})
+
+    def test_old_games_are_ruled_out_or_listed(self) -> None:
+        def result(*old: dict):
+            start = game("1946-11-01", season=1947, player_id=90)
+            return find(flags(history(start, *old), game("2015-01-01", pts=56, reb=16, ast=15)), "55+ points, 15+ rebounds and 15+ assists")
+
+        def wilt(**stats: object) -> dict:
+            return game("1968-01-01", season=1968, player_id=13, player_name="Wilt", **stats)
+
+        # He is missing rebounds, but he only scored 40, or only had 3 assists.
+        self.assertTrue(result(wilt(pts=40, reb=None, ast=15)).ruled_out)
+        self.assertTrue(result(wilt(pts=60, reb=None, ast=3)).ruled_out)
+        self.assertIsNone(result(wilt(pts=60, reb=None, ast=3)).check_first)
+        # This one could have been it. A stored zero is treated as a blank too.
+        for blank in (None, 0):
+            item = result(wilt(pts=60, reb=blank, ast=16))
+            self.assertFalse(item.ruled_out)
+            self.assertIn("Wilt, January 1, 1968 (60 pts, no rebounds)", item.check_first)
+
+    def test_old_games_work_without_points(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        busy = [game(f"2010-01-{d:02d}", season=2010, player_id=d, reb=26, ast=2) for d in range(1, 12)]
+        busy += [game(f"2011-01-{d:02d}", season=2011, player_id=d, reb=2, ast=16) for d in range(1, 12)]
+
+        def result(ast: int):
+            old = game("1970-01-01", season=1970, player_id=13, player_name="Old", pts=8, reb=None, ast=ast)
+            return find(flags(history(start, *busy, old), game("2015-01-01", pts=8, reb=25, ast=15)), "25 rebounds and 15 assists")
+
+        self.assertTrue(result(14).ruled_out)
+        self.assertIn("Old, January 1, 1970", result(15).check_first)
+
+    def test_missing_number_is_judged_by_the_players_own_best(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        def result(best: int):
+            known = [game(f"1967-{m:02d}-{d:02d}", season=1967, player_id=13, player_name="Old", reb=best) for m in (1, 2) for d in range(1, 28)]
+            gap = game("1968-01-01", season=1968, player_id=13, player_name="Old", pts=60, reb=None, ast=16)
+            return find(flags(history(start, *known, gap), game("2015-01-01", pts=56, reb=16, ast=15)), "55+ points, 15+ rebounds and 15+ assists")
+
+        self.assertTrue(result(6).ruled_out)
+        self.assertIsNotNone(result(12).check_first)
 
     def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
         start = game("1946-11-01", season=1947, player_id=90)

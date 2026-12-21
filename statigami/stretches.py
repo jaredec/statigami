@@ -27,6 +27,9 @@ NOUN = {
     "blk": "blocks", "fg3m": "threes", "win": "wins",
 }
 SINCE = {"pts": 1947, "win": 1947, "fg3m": 1980, "reb": 1984, "ast": 1984, "stl": 1984, "blk": 1984}
+# The most anyone has had in a game, for players we know too little about.
+MOST = {"pts": 100, "reb": 55, "ast": 30, "stl": 11, "blk": 17, "fg3m": 14, "win": 1}
+OFFICIAL = {"pts": 1947, "win": 1947, "ast": 1947, "reb": 1951, "stl": 1974, "blk": 1974, "fg3m": 1980}
 SPANS = (3, 5, 10)
 MAX_PLAYERS = 2
 MIN_START = 10
@@ -86,6 +89,8 @@ class Found:
     last_row: int | None
     stats: tuple[str, ...] = ()
     older_row: int | None = None
+    # Old players who could match but are missing a number. Empty means ruled out.
+    gaps: list[str] | None = None
 
 
 class Table:
@@ -115,6 +120,24 @@ class Table:
             return 0, None
         return len(np.unique(self.players[start:end][hits])), int(self.rows[start + hits[-1]])
 
+
+    def possible(self, wanted: dict[int, float], since: int, player: int, number: int | None, after: int | None, history: Any) -> list[str]:
+        """Best-case totals from the old seasons. Whoever is not here is ruled out."""
+        first = max(OFFICIAL[STAT_NAMES[column]] for column in wanted)
+        mask = (self.seasons >= first) & (self.seasons < since) & (self.players != player)
+        if after is not None:
+            mask &= self.rows > after
+        if number is not None and self.games is not None:
+            mask &= self.games == number
+        for column, value in wanted.items():
+            mask &= self.values[:, column] >= value - 1e-6
+        hits = np.flatnonzero(mask)
+        hits = hits[np.argsort(-self.values[hits, 0], kind="stable")]  # Biggest scorers first.
+        out: dict[tuple[int, int], str] = {}
+        for row in self.rows[hits]:
+            who = (int(history.players[row]), int(history.seasons[row]))
+            out.setdefault(who, f"{history.names[row]}, {who[1] - 1}-{who[1] % 100:02d}")
+        return list(out.values())
 
     def older(self, wanted: dict[int, float], since: int, player: int, number: int | None) -> int | None:
         """The latest match from before the trusted seasons. Blanks there count as nothing, so a match is real."""
@@ -156,6 +179,25 @@ class Stretches:
         total = np.vstack([np.zeros(base.shape[1]), np.nancumsum(base, axis=0)])
         blank = np.vstack([np.zeros(base.shape[1]), np.cumsum(np.isnan(base), axis=0)])
 
+        # The same numbers with every old blank filled at its best case.
+        cutoff = max(SINCE.values())
+        old = season < cutoff
+        best = base.copy()
+        unknown = np.zeros(len(order), bool)
+        for column, name in enumerate(STAT_NAMES):
+            gap = old & (np.isnan(base[:, column]) | ((base[:, column] == 0) & (name in {"reb", "ast", "stl", "blk"})))
+            gap &= season >= OFFICIAL[name]
+            best[gap, column] = MOST[name]
+            if name in history.ceilings:
+                best[gap, column] = np.minimum(MOST[name], history.ceilings[name][order][gap])
+            unknown |= gap
+        self.best_case, self.old = best, old
+        best_total = np.vstack([np.zeros(base.shape[1]), np.nancumsum(best, axis=0)])
+        gap_count = np.r_[0, np.cumsum(unknown)]
+
+        def best_sums(first: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            return best_total[index + 1] - best_total[first], old & (gap_count[index + 1] > gap_count[first])
+
         def sums(first: np.ndarray) -> np.ndarray:
             out = total[index + 1] - total[first]
             # A blank kills a recent total. In the gappy old seasons it only lowers
@@ -164,15 +206,21 @@ class Stretches:
             return out
 
         self.spans = {}
+        self.best_tables: dict[int, Table] = {}
         for size in SPANS:
             keep = index - self.season_start >= size - 1
             values = sums(np.maximum(index - size + 1, 0))[keep]
             self.spans[size] = Table(values, order[keep], history, SPAN, size)
+            high, gappy = best_sums(np.maximum(index - size + 1, 0))
+            self.best_tables[id(self.spans[size])] = Table(high[keep & gappy], order[keep & gappy], history, SPAN, size)
 
         def opening(first: np.ndarray, keep: np.ndarray, shape: Shape) -> Table:
             number = index - first + 1
             keep = keep & (number >= MIN_START) & (number <= MAX_START)
-            return Table(sums(first)[keep], order[keep], history, shape, number[keep])
+            table = Table(sums(first)[keep], order[keep], history, shape, number[keep])
+            high, gappy = best_sums(first)
+            self.best_tables[id(table)] = Table(high[keep & gappy], order[keep & gappy], history, shape, number[keep & gappy])
+            return table
 
         self.starts = opening(self.season_start, np.ones(len(order), bool), START)
         rookie = season == season[career_start]
@@ -225,8 +273,11 @@ class Stretches:
                     return
             players, _score, wanted, since, last = now
             older = table.older(wanted, since, row.player_id, number) if last is None else None
+            gaps = None
+            if last is None:
+                gaps = self.best_tables[id(table)].possible(wanted, since, row.player_id, number, older, history)
             names = tuple(STAT_NAMES[column] for column in wanted)
-            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last, names, older))
+            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last, names, older, gaps))
 
         for size in SPANS:
             if len(log) - opened >= size:

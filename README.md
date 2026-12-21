@@ -47,7 +47,10 @@ How it words a claim:
 
 - Somebody did it before: "first since Michael Jordan on April 13, 1989."
 - Nobody did: "first in NBA history," plus when steals, blocks, or turnovers were first tracked if the claim uses them.
-- `CHECK, THEN POST` appears when that wording leans on seasons before 1983-84, where box scores have gaps. It means the database cannot prove it. Look it up before posting.
+- Old box scores are often missing a number. For each claim, `scan` goes through the old games anyway. A game that fell short on any number it did record is ruled out. So is one where the player would have needed to beat his own career best by more than 25%.
+- If nothing is left, it says "older games ruled out" and needs no further search.
+- If something is left, it says `CHECK, THEN POST` and names the games or players to look up.
+- This only covers games that are in the database. A game missing from it entirely cannot be ruled out.
 - A plus sign means the number was rounded down to a mark (56 points as 55+). No plus sign means it is exact.
 - On a database that starts after 1946-47 it never says NBA history.
 

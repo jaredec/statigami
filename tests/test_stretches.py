@@ -109,13 +109,23 @@ class StretchTests(unittest.TestCase):
         tonight = game("2015-01-10", pts=32, reb=13, team_abbreviation="T1", player_name="Now")
         item = find(flags(history(*first_ever, *mine), tonight), "first 10 games of a season")
         self.assertEqual(item.wording, "first in NBA history")
-        self.assertIn("gaps", item.check_first)
+        self.assertTrue(item.ruled_out)
+        # Someone whose missing rebounds could have got him there is named.
+        maybe = start("Could Be", 1970, 10, pts=33, reb=12)
+        maybe[3]["reb"] = None
+        item = find(flags(history(*first_ever, *maybe, *mine), tonight), "first 10 games of a season")
+        self.assertIn("Could Be, 1969-70", item.check_first)
+        # Thirty points in all is not enough, whatever he rebounded.
+        never = start("Never", 1970, 10, pts=3, reb=12)
+        never[3]["reb"] = None
+        item = find(flags(history(*first_ever, *never, *mine), tonight), "first 10 games of a season")
+        self.assertTrue(item.ruled_out)
         # A blank rebound total in one old game must not hide him.
         kareem = start("Old Great", 1972, 10, pts=35, reb=17)
         kareem[4]["reb"] = None
         item = find(flags(history(*first_ever, *kareem, *mine), tonight), "first 10 games of a season")
         self.assertEqual(item.wording, "first since Old Great on January 10, 1972")
-        self.assertIn("in between", item.check_first)
+        self.assertIsNone(item.check_first)
 
     def test_contrived_averages_are_dropped(self) -> None:
         recent = [*run_of(90, "First", 2005, 1), *run_of(2, "Recent", 2012, 10, pts=36)]

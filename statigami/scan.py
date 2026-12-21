@@ -63,6 +63,21 @@ FIRST_TRACKED = {
     "tov": ("turnovers", "1977-78"), "oreb": ("offensive rebounds", "1973-74"),
     "plus_minus": ("plus-minus", "1996-97"),
 }
+# First season each stat was official. Before that there is nothing to look up.
+OFFICIAL_SINCE = {
+    "pts": 1947, "ftm": 1947, "fgm": 1947, "fga": 1947, "fta": 1947, "ast": 1947, "win": 1947,
+    "plus_minus": 1997, "reb": 1951, "min": 1952, "stl": 1974, "blk": 1974, "oreb": 1974, "tov": 1978, "fg3m": 1980,
+}
+# In old games a zero for one of these usually means nobody wrote it down.
+OFTEN_BLANK = frozenset({"reb", "ast", "stl", "blk", "tov", "min", "fga", "fta", "oreb"})
+SHOW_GAPS = 12
+# A missing number is given its best case: this far above the player's own best game.
+BEST_CASE = 1.25
+KNOWN_GAMES = 50
+NICE = {
+    "reb": "rebounds", "ast": "assists", "stl": "steals", "blk": "blocks", "tov": "turnovers",
+    "min": "minutes", "fga": "shot attempts", "fta": "free throw attempts", "oreb": "offensive rebounds",
+}
 RUNS = frozenset({"last few games", "season start", "rookie start", "new team", "streak", "last five games"})
 STARTS = frozenset({"season start", "rookie start", "new team"})
 START_REPEAT_DAYS = 60
@@ -139,6 +154,8 @@ class Flag:
     # Wording for the post, and a warning when it leans on seasons with gaps.
     wording: str = ""
     check_first: str | None = None
+    # Set when the old seasons have gaps but no game in them could match.
+    ruled_out: bool = False
     pick: bool = False
     also: list[str] = field(default_factory=list)
     # Families told by the "also" lines, so they count as told too.
@@ -179,9 +196,14 @@ def long_date(day: str) -> str:
 
 def describe(
     history: "History", flag: Flag, stats: set[str], last: tuple[str, str] | None, older: tuple[str, str] | None,
-    since: int,
+    since: int, gaps: list[str] | None = None,
 ) -> Flag:
-    """Say who did it last. With nobody to name, say NBA history."""
+    """Say who did it last. With nobody to name, say NBA history.
+
+    ``gaps`` lists the old games or players that could match but are missing a
+    number. An empty list means the old seasons are ruled out. None means this
+    kind of claim cannot be ruled out that way.
+    """
     flag.stats = tuple(sorted(stats))
     match = last or older
     if match is not None:
@@ -197,7 +219,8 @@ def describe(
             flag.check_first = (
                 f"that match is from before {season_label(since)}, when box scores have gaps. "
                 "Check that nobody did it in between."
-            )
+            ) if gaps is None else gap_words(gaps, "since then")
+            flag.ruled_out = gaps == []
         return flag
     if history.first_season > 1947:
         flag.wording = f"first since at least {season_label(since)}"
@@ -208,8 +231,22 @@ def describe(
     if tracked:
         flag.wording += " (" + ", ".join(f"{noun} tracked since {year}" for noun, year in tracked) + ")"
     if not stats <= ALWAYS_KEPT:
-        flag.check_first = f"box scores before {season_label(since)} have gaps. Check older players by hand."
+        flag.check_first = (
+            f"box scores before {season_label(since)} have gaps. Check older players by hand."
+        ) if gaps is None else gap_words(gaps, f"before {season_label(since)}")
+        flag.ruled_out = gaps == []
     return flag
+
+
+def gap_words(gaps: list[str], when: str) -> str | None:
+    if not gaps:
+        return None
+    if len(gaps) <= SHOW_GAPS:
+        return f"look up only these. They are missing a number and could match: {'; '.join(gaps)}."
+    return (
+        f"{len(gaps)} possible matches {when} are missing a number, too many to clear by hand. "
+        f"The likeliest: {'; '.join(gaps[:5])}."
+    )
 
 
 def season_label(end_year: int) -> str:
@@ -297,6 +334,7 @@ class History:
         self._streaks()
         self._last_five()
         self.values["leads_all"] = leads_all(games)
+        self.ceilings = self._ceilings()
         self.teams = team_table(games)
         self.wins = win_column(games, self.teams)
         self.career_points = games.groupby("player_id")["pts"].sum().to_dict()
@@ -355,6 +393,16 @@ class History:
             full[rolled.index.get_level_values(-1)] = rolled.to_numpy()
             self.values[f"five_{stat}"] = full
 
+    def _ceilings(self) -> dict[str, np.ndarray]:
+        """For each row and stat, the most that player could realistically have had."""
+        out = {}
+        for name in ("reb", "ast", "stl", "blk", "tov", "oreb"):
+            known = self.games[name].where(self.games[name] > 0)
+            by_player = known.groupby(self.games["player_id"])
+            top = np.ceil(by_player.transform("max") * BEST_CASE)
+            out[name] = top.where(by_player.transform("count") >= KNOWN_GAMES, np.inf).to_numpy()
+        return out
+
     # Lookups.
     def team_name(self, code: Any, season: int) -> str:
         """The franchise behind a team code. A brand-new season uses the code's latest one."""
@@ -381,6 +429,52 @@ class History:
                 mask = test if mask is None else mask & test
             self._matches[key] = np.flatnonzero(mask)
         return self._matches[key]
+
+    def could_match(self, conditions: tuple[tuple[str, str, float], ...], after: int | None, since: int) -> list[str] | None:
+        """Old games that meet every number they recorded and are missing at least one.
+
+        Anything not on this list is ruled out. None when the claim is not
+        about plain box score numbers.
+        """
+        plain: list[tuple[str, str, float]] = []
+        for name, op, value in conditions:
+            if name == "triple":
+                plain += [("pts", ">=", 10.0), ("reb", ">=", 10.0), ("ast", ">=", 10.0)]
+            elif name in OFFICIAL_SINCE or name in {"fg_miss", "ft_miss", "fg_pct"}:
+                plain.append((name, op, value))
+            else:
+                return None
+        needs = {"fg_miss": "fga", "fg_pct": "fga", "ft_miss": "fta"}
+        first = max(OFFICIAL_SINCE[needs.get(name, name)] for name, _op, _value in plain)
+        low = int(np.searchsorted(self.seasons, first))
+        high = int(np.searchsorted(self.seasons, since))
+        if after is not None:
+            low = max(low, after + 1)
+        if low >= high:
+            return []
+        window = slice(low, high)
+        possible, certain = np.ones(high - low, bool), np.ones(high - low, bool)
+        blanks: dict[str, np.ndarray] = {}
+        for name, op, value in plain:
+            column = self.values[name][window]
+            base = needs.get(name, name)
+            raw = self.values[base][window]
+            blank = np.isnan(raw) | ((raw == 0) & (base in OFTEN_BLANK))
+            met = (column >= value) if op == ">=" else (column <= value)
+            if name == "fga" and op == "<=":
+                blank &= ~(self.values["fgm"][window] > value)  # He made more than that.
+            if op == ">=" and base in self.ceilings:
+                blank &= self.ceilings[base][window] >= value
+            possible &= met | blank
+            certain &= met & ~blank
+            blanks[base] = blank
+        rows = np.flatnonzero(possible & ~certain)
+        rows = rows[np.argsort(-np.nan_to_num(self.values["pts"][window][rows]), kind="stable")]
+        return [
+            f"{self.names[low + r]}, {long_date(str(self.dates[low + r]))} "
+            f"({int(np.nan_to_num(self.values['pts'][low + r]))} pts, no {'/'.join(NICE.get(n, n) for n, b in blanks.items() if b[r])})"
+            for r in rows
+        ]
 
     def earlier(self, found: np.ndarray, since: int, cut: int) -> tuple[np.ndarray, int | None]:
         """Matches inside the trusted window, and the latest one before it."""
@@ -478,6 +572,26 @@ def pair_table(games: pd.DataFrame) -> pd.DataFrame:
     return both.sort_values(["game_date", "game_id"], kind="stable").reset_index(drop=True)
 
 
+def pair_gaps(past: pd.DataFrame, chosen: tuple, points: int, since: int, older: Any) -> list[str]:
+    """Old teammate pairs who could match but are missing a number."""
+    first = max(OFFICIAL_SINCE[stat] for stat, _v, _n in chosen)
+    old = past[(past["season"] < since) & (past["season"] >= first) & (past["low_pts"] >= points)]
+    if older is not None:
+        old = old[old["game_date"] > str(older["game_date"])]
+    possible, certain = np.ones(len(old), bool), np.ones(len(old), bool)
+    for stat, value, _noun in chosen:
+        for column in (stat, f"{stat}_2"):
+            numbers = old[column].to_numpy(dtype="float64")
+            blank = np.isnan(numbers) | ((numbers == 0) & (stat in OFTEN_BLANK))
+            possible &= (numbers >= value) | blank
+            certain &= (numbers >= value) & ~blank
+    left = old[possible & ~certain].sort_values("low_pts", ascending=False)
+    return [
+        f"{pair.player_name} and {pair.player_name_2}, {long_date(str(pair.game_date))} ({int(pair.pts)} and {int(pair.pts_2)} pts)"
+        for pair in left.itertuples()
+    ]
+
+
 def pair_line(pair: Any) -> str:
     """Each teammate's own numbers, not the team's."""
     def one(name: str, tail: str) -> str:
@@ -534,7 +648,8 @@ def scan_pairs(history: History, tonight: pd.DataFrame, day: str) -> list[Flag]:
                     bref_url(pair.matchup, day, int(pair.season)),
                     None if match is None else bref_url(match["matchup"], str(match["game_date"]), int(match["season"])),
                 )
-                flags.append(describe(history, flag, names, known, named(older), since))
+                gaps = None if last is not None else pair_gaps(past, chosen, points, since, older)
+                flags.append(describe(history, flag, names, known, named(older), since, gaps))
     return flags
 
 
@@ -550,7 +665,7 @@ def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Fla
         flags.append(
             row_flag(
                 history, row, item.kind, item.text, item.players, item.since, item.last_row, item.older_row,
-                set(item.stats), 1 + (item.parts - 1) / 3, players=True,
+                set(item.stats), 1 + (item.parts - 1) / 3, players=True, gaps=item.gaps,
             )
         )
     return flags
@@ -725,10 +840,12 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
     kept: dict[frozenset, int] = {}
     flags: list[Flag] = []
 
-    def flag(kind: str, text: str, inside: np.ndarray, older: int | None, since: int, parts: int, stats: set[str]) -> None:
+    def flag(kind: str, text: str, inside: np.ndarray, older: int | None, since: int, parts: int, stats: set[str],
+             conditions: tuple | None = None) -> None:
         last = int(inside[-1]) if len(inside) else None
+        gaps = history.could_match(conditions, older, since) if last is None and conditions else None
         flags.append(
-            row_flag(history, row, kind, text, len(inside), since, last, older, stats, float(parts))
+            row_flag(history, row, kind, text, len(inside), since, last, older, stats, float(parts), gaps=gaps)
         )
 
     for claim in line_claims(row, context):
@@ -760,7 +877,7 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
             for name, op, value in claim.conditions if op == ">="
         )
         text = without_plus(claim.text) if exact else claim.text
-        flag(claim.kind, text, inside, older, since, claim.parts, stats)
+        flag(claim.kind, text, inside, older, since, claim.parts, stats, claim.conditions)
         # On a tie, lead with what people notice first.
         used = {name for name, _op, _value in claim.conditions}
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
@@ -795,6 +912,7 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
 def row_flag(
     history: History, row: Any, kind: str, text: str, earlier: int, since: int, last: int | None,
     older: int | None, stats: set[str], parts: float, *, players: bool = False,
+    gaps: list[str] | None = None,
 ) -> Flag:
     """One player's flag, scored by how rare it is, who did it last, and how good tonight was."""
     match = last if last is not None else older
@@ -819,7 +937,7 @@ def row_flag(
         ),
         counts_players=players,
     )
-    return describe(history, flag, stats, known, named(older), since)
+    return describe(history, flag, stats, known, named(older), since, gaps)
 
 
 def box_line(row: Any) -> str:
@@ -1099,6 +1217,8 @@ def format_flags(by_day: dict[str, list[Flag]], lines: dict[str, int] | None = N
             out.append(f"  {item.label}: {item.who} ({item.matchup}), {item.claim}")
             out.append(f"      {item.wording}")
             out.append(f"      {item.line} | {item.count()}")
+            if item.ruled_out:
+                out.append("      older games ruled out: nobody missing a number could realistically have done it")
             if item.check_first:
                 out.append(f"      CHECK: {item.check_first}")
             for extra in item.also:
