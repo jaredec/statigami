@@ -36,8 +36,18 @@ Rules it follows:
 - Only games on earlier dates count. A missing stat is never read as zero.
 - Rebounds, assists, steals, blocks, turnovers, and attempts count from 1983-84, threes from 1979-80, points from the start of the file. An older match is mentioned, not counted.
 - A claim that a later play could undo, such as zero turnovers, waits for the final.
-- A streak or a stretch is flagged when it first becomes rare, not every night after.
 - Stretch claims count players, not games, so one player's hot month counts once.
+- A player's similar flag waits a week, unless the new one is clearly better.
+- "First since" someone within the last year is dropped, unless only one player has ever done it.
+
+How it words a claim:
+
+- Somebody did it before: "first since Michael Jordan on April 13, 1989."
+- Nobody did: "first in NBA history," plus when steals, blocks, or turnovers were first tracked if the claim uses them.
+- `CHECK FIRST` appears when that wording leans on seasons before 1983-84, where box scores have gaps. It means the database cannot prove it. Look it up before posting.
+- On a database that starts after 1946-47 it never says NBA history.
+
+`POST THIS` marks the best one or two of the night. Everything else is `maybe`.
 
 Each flag prints Basketball-Reference links to check by hand. `scan` never fetches those pages, and it never posts. The limits are constants at the top of `statigami/scan.py`.
 

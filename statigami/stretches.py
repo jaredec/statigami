@@ -45,7 +45,7 @@ class Shape:
 SPAN = Shape(
     {"pts": 25, "reb": 7, "ast": 6, "stl": 1.8, "blk": 1, "fg3m": 3.4},
     {"pts": 32, "reb": 15, "ast": 11, "stl": 3.4, "blk": 4, "fg3m": 6},
-    (2, 5),
+    (2, 4),
 )
 START = Shape(
     {"pts": 25, "reb": 8, "ast": 7, "stl": 2, "blk": 2, "fg3m": 3.5, "win": 0.7},
@@ -82,6 +82,8 @@ class Found:
     parts: int
     since: int
     last_row: int | None
+    stats: tuple[str, ...] = ()
+    older_row: int | None = None
 
 
 class Table:
@@ -112,6 +114,18 @@ class Table:
         return len(np.unique(self.players[start:end][hits])), int(self.rows[start + hits[-1]])
 
 
+    def older(self, wanted: dict[int, float], since: int, player: int, number: int | None) -> int | None:
+        """The latest match from before the trusted seasons. Blanks there count as nothing, so a match is real."""
+        end = np.searchsorted(self.seasons, since)
+        mask = self.players[:end] != player
+        if number is not None and self.games is not None:
+            mask &= self.games[:end] == number
+        for column, value in wanted.items():
+            mask &= self.values[:end, column] >= value - 1e-6
+        hits = np.flatnonzero(mask)
+        return int(self.rows[hits[-1]]) if len(hits) else None
+
+
 class Stretches:
     def __init__(self, history: Any) -> None:
         self.history = history
@@ -138,7 +152,9 @@ class Stretches:
 
         def sums(first: np.ndarray) -> np.ndarray:
             out = total[index + 1] - total[first]
-            out[(blank[index + 1] - blank[first]) > 0] = np.nan
+            # A blank kills a recent total. In the gappy old seasons it only lowers
+            # it, and those rows are used to find an older match, never to count.
+            out[((blank[index + 1] - blank[first]) > 0) & (season >= max(SINCE.values()))[:, None]] = np.nan
             return out
 
         self.spans = {}
@@ -202,7 +218,9 @@ class Stretches:
                 if was is not None and was[0] <= now[0] and (number is None or size % 5):
                     return
             players, _score, wanted, since, last = now
-            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last))
+            older = table.older(wanted, since, row.player_id, number) if last is None else None
+            names = tuple(STAT_NAMES[column] for column in wanted)
+            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last, names, older))
 
         for size in SPANS:
             if len(log) - opened >= size:
@@ -231,7 +249,8 @@ class Stretches:
         totals = kind in {"last few games", "new team"}
         best = None
         seen: dict[tuple[str, ...], int] = {}
-        for parts in range(shape.parts[0], shape.parts[1] + 1):
+        most = 3 if kind == "last few games" and size == 3 else shape.parts[1]
+        for parts in range(shape.parts[0], most + 1):
             for names in itertools.combinations(usable, parts):
                 if names == ("win",) or not any(
                     average[STAT_NAMES.index(name)] >= shape.star.get(name, np.inf) for name in names
@@ -255,7 +274,8 @@ class Stretches:
                 shorter = [seen[part] for n in range(1, parts) for part in itertools.combinations(names, n) if part in seen]
                 if shorter and min(shorter) <= MAX_PLAYERS and players >= min(shorter):
                     continue  # The extra stat did not make it any rarer.
-                score = -players - 0.6 * parts
+                # Steals, blocks and threes make a claim rarer but harder to care about.
+                score = -players - 0.6 * parts - 0.3 * len(set(names) & {"stl", "blk"})
                 if best is None or score > best[1]:
                     best = (players, score, wanted, since, last)
         return best
@@ -285,10 +305,12 @@ class Stretches:
             earlier = len(np.unique(self.history.players[rows[before]]))
             if players > MAX_PLAYERS or (earlier <= MAX_PLAYERS and (players > 0 or earlier == 0)):
                 continue  # Not rare, or it was already this rare a game ago.
+            old = np.flatnonzero(~inside & (lengths[:end] == length) & ~mine) if not len(now) else now[:0]
             words = " / ".join(f"{value}+ {NOUN[name]}" for name, value in marks)
             item = Found(
                 "streak", f"{length} straight games with {words}", players, len(marks), since,
-                int(rows[now[-1]]) if len(now) else None,
+                int(rows[now[-1]]) if len(now) else None, tuple(name for name, _value in marks),
+                int(rows[old[-1]]) if len(old) else None,
             )
             score = -players - 0.3 * len(marks) + 0.2 * length + marks[0][1] / 20
             if best is None or score > best[0]:

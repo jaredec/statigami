@@ -85,6 +85,31 @@ class StretchTests(unittest.TestCase):
         item = find(found, "two teammates each with 35+ points, 5+ threes")
         self.assertEqual((item.who, item.earlier), ("C and D", 0))
 
+    def test_three_game_claims_use_at_most_three_stats(self) -> None:
+        mine = run_of(1, "Now", 2015, 2, pts=40, reb=12, ast=12, stl=4, blk=4)
+        line = game("2015-01-03", pts=40, reb=12, ast=12, stl=4, blk=4, team_abbreviation="T1")
+        item = find(flags(history(*mine), line), "over his last 3 games")
+        self.assertLessEqual(len(item.stats), 3)
+
+    def test_an_old_great_is_named_before_saying_nba_history(self) -> None:
+        def start(name: str, season: int, count: int, **stats: object):
+            return run_of(1 if name == "Now" else 7, name, season, count, **stats)
+
+        # Plenty of scorers, so points alone are common and the rebounds matter.
+        scorers = [row for p in range(20, 24) for row in run_of(p, f"P{p}", 2010, 10, pts=36)]
+        first_ever = [*run_of(90, "First", 1947, 1), *scorers]
+        mine = start("Now", 2015, 9, pts=32, reb=13)
+        tonight = game("2015-01-10", pts=32, reb=13, team_abbreviation="T1", player_name="Now")
+        item = find(flags(history(*first_ever, *mine), tonight), "first 10 games of a season")
+        self.assertEqual(item.wording, "first in NBA history")
+        self.assertIn("gaps", item.check_first)
+        # A blank rebound total in one old game must not hide him.
+        kareem = start("Old Great", 1972, 10, pts=35, reb=17)
+        kareem[4]["reb"] = None
+        item = find(flags(history(*first_ever, *kareem, *mine), tonight), "first 10 games of a season")
+        self.assertEqual(item.wording, "first since Old Great on January 10, 1972")
+        self.assertIn("in between", item.check_first)
+
     def test_no_career_highs(self) -> None:
         mine = [row for month in (1, 2, 3, 4) for row in run_of(1, "Now", 2014, 28, month=month)]
         found = flags(history(*run_of(9, "F", 2005, 1), *mine), game("2015-01-01", pts=44))

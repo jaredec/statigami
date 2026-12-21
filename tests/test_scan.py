@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from statigami.db import create_schema
-from statigami.scan import History, live_games, rank, read_games, run, scan_games, scan_range, tidy
+from statigami.scan import Flag, History, Memory, live_games, rank, read_games, run, scan_games, scan_range, tidy
 
 BASE = {
     "player_id": 1, "player_name": "Player 1", "team_abbreviation": "BOS", "season": 2015,
@@ -61,7 +61,7 @@ class ScanTests(unittest.TestCase):
         past = history(game("1978-01-01", season=1978, player_id=2, player_name="Old Timer", blk=12))
         item = find(flags(past, game("2015-01-01", blk=12)), "12+ blocks")
         self.assertEqual((item.earlier, item.since), (0, "since 1983-84"))
-        self.assertIn("Old Timer on 1978-01-01", item.sentence())
+        self.assertIn("first since Old Timer on January 1, 1978", item.sentence())
 
     def test_return_from_missed_games(self) -> None:
         team = [game(f"2015-01-{d:02d}", player_id=9, player_name="Teammate") for d in range(1, 13)]
@@ -129,6 +129,42 @@ class ScanTests(unittest.TestCase):
         top = rank(found, 5)
         self.assertEqual(len(top), 5)
         self.assertEqual(len({item.who for item in top}), 5)
+
+    def test_wording(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        kobe = game("2006-01-22", season=2006, player_id=8, player_name="Kobe Bryant", pts=81)
+        item = find(flags(history(start, kobe), game("2015-01-01", pts=82)), "80+ points")
+        self.assertEqual(item.wording, "first since Kobe Bryant on January 22, 2006")
+        self.assertIsNone(item.check_first)
+        item = find(flags(history(start), game("2015-01-01", pts=82)), "80+ points")
+        self.assertEqual((item.wording, item.check_first), ("first in NBA history", None))
+        item = find(flags(history(start), game("2015-01-01", blk=12)), "12+ blocks")
+        self.assertEqual(item.wording, "first in NBA history (steals and blocks tracked since 1973-74)")
+        self.assertIsNotNone(item.check_first)
+        item = find(flags(history(game("2010-01-01", season=2010)), game("2015-01-01", pts=82)), "80+ points")
+        self.assertNotIn("history", item.wording)
+
+    def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        wilt = game("1968-01-01", season=1968, player_id=13, player_name="Wilt", pts=53, ast=14, tov=0)
+        item = find(flags(history(start, wilt), game("2015-01-01", pts=52, ast=11, tov=0)), "0 turnovers")
+        self.assertIn("turnovers tracked since 1977-78", item.wording)
+
+    def test_repeats_wait_a_week_unless_better(self) -> None:
+        def item(day: str, score: float) -> Flag:
+            return Flag(day, "A", "T", "T vs. U", "", "streak", "x", 0, "since", None, None, score)
+
+        memory = Memory()
+        memory.remember([item("2015-01-01", 1.5)])
+        self.assertEqual(memory.fresh([item("2015-01-04", 2.0)]), [])
+        self.assertEqual(len(memory.fresh([item("2015-01-04", 2.6)])), 1)
+        self.assertEqual(len(memory.fresh([item("2015-01-08", 0.0)])), 1)
+        memory.remember([item("2015-01-09", 0.2)])
+        self.assertEqual(len(memory.fresh([item("2015-01-10", 1.1)])), 1)
+
+    def test_first_since_last_month_is_dropped(self) -> None:
+        past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12) for d in (1, 2, 3)))
+        self.assertEqual(rank(flags(past, game("2015-01-01", blk=12)), 5), [])
 
     def test_reads_a_database_file(self) -> None:
         folder = tempfile.TemporaryDirectory()

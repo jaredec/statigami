@@ -55,6 +55,23 @@ MAX_STREAKS = 20
 MAX_TEAM = 20
 # Teammates matching on several stats: under 30 points each, then 30 or more.
 MAX_PAIR = (0, 6)
+# Recorded for as long as the stat has existed, so "NBA history" needs no caveat.
+ALWAYS_KEPT = frozenset({"pts", "ftm", "fgm", "fg3m"})
+FIRST_TRACKED = {
+    "stl": ("steals and blocks", "1973-74"), "blk": ("steals and blocks", "1973-74"),
+    "tov": ("turnovers", "1977-78"), "oreb": ("offensive rebounds", "1973-74"),
+    "plus_minus": ("plus-minus", "1996-97"),
+}
+RUNS = frozenset({"last few games", "season start", "rookie start", "new team", "streak", "last five games"})
+# The same kind of flag on the same player waits this long, unless it is clearly better.
+REPEAT_DAYS = 7
+# "First since" someone last month is not a story, unless only one has ever done it.
+STALE_DAYS = 365
+CLEARLY_BETTER = 1.0
+# The best one or two a night, if they are good enough, are marked "post this".
+POST_SCORE = 1.0
+POST_PER_NIGHT = 2
+
 # An extra stat must cut the count to a third, or it is only decoration.
 GAIN = 3
 
@@ -104,20 +121,63 @@ class Flag:
     score: float
     check_url: str | None = None
     last_url: str | None = None
-    older: str | None = None
     counts_players: bool = False
+    stats: tuple[str, ...] = ()
+    # Wording for the post, and a warning when it leans on seasons with gaps.
+    wording: str = ""
+    check_first: str | None = None
+    pick: bool = False
     also: list[str] = field(default_factory=list)
 
+    @property
+    def family(self) -> str:
+        """Flags in one family tell the same story, so they should not repeat nightly."""
+        if self.kind in RUNS:
+            return "run"
+        return self.kind if self.kind == "teammates" else f"{self.kind}:{','.join(self.stats)}"
+
+    def count(self) -> str:
+        unit = "other player" if self.counts_players else "earlier case"
+        return f"{self.earlier or 'no'} {unit}{'' if self.earlier == 1 else 's'} {self.since}"
+
     def sentence(self) -> str:
-        if self.earlier == 0:
-            text = f"{'no other player' if self.counts_players else 'no earlier case'} in this database {self.since}"
-        else:
-            unit = "other player" if self.counts_players else "earlier case"
-            times = unit if self.earlier == 1 else unit + "s"
-            text = f"{self.earlier} {times} {self.since}, last by {self.last_who} on {self.last_date}"
-        if self.older:
-            text += f" (but {self.older} did it before then, when the records have gaps)"
-        return text
+        return f"{self.wording} ({self.count()})"
+
+
+def long_date(day: str) -> str:
+    when = date.fromisoformat(day)
+    return f"{when:%B} {when.day}, {when.year}"
+
+
+def describe(
+    history: "History", flag: Flag, stats: set[str], last: tuple[str, str] | None, older: tuple[str, str] | None,
+    since: int,
+) -> Flag:
+    """Say who did it last. With nobody to name, say NBA history."""
+    flag.stats = tuple(sorted(stats))
+    match = last or older
+    if match is not None:
+        who, day = match
+        flag.last_who, flag.last_date = who, day
+        own = "they" if flag.kind in {"team", "teammates"} else "he"
+        flag.wording = f"first since {own + ' did it' if who == flag.who else who} on {long_date(day)}"
+        if last is None:
+            flag.check_first = (
+                f"that match is from before {season_label(since)}, when box scores have gaps. "
+                "Check that nobody did it in between."
+            )
+        return flag
+    if history.first_season > 1947:
+        flag.wording = f"first since at least {season_label(since)}"
+        flag.check_first = "this database does not go back to 1946-47, so do not say NBA history."
+        return flag
+    flag.wording = "first in NBA history"
+    tracked = dict.fromkeys(FIRST_TRACKED[stat] for stat in sorted(stats) if stat in FIRST_TRACKED)
+    if tracked:
+        flag.wording += " (" + ", ".join(f"{noun} tracked since {year}" for noun, year in tracked) + ")"
+    if not stats <= ALWAYS_KEPT:
+        flag.check_first = f"box scores before {season_label(since)} have gaps. Check older players by hand."
+    return flag
 
 
 def season_label(end_year: int) -> str:
@@ -207,6 +267,7 @@ class History:
         self.values["leads_all"] = leads_all(games)
         self.teams = team_table(games)
         self.wins = win_column(games, self.teams)
+        self.career_points = games.groupby("player_id")["pts"].sum().to_dict()
         self.pairs = pair_table(games)
         self._matches: dict[tuple, np.ndarray] = {}
         self._season_start = {
@@ -370,21 +431,32 @@ def scan_pairs(history: History, tonight: pd.DataFrame, day: str) -> list[Flag]:
                 shorter = [counts[part] for n in range(1, size) for part in itertools.combinations(chosen, n)]
                 if len(old) > MAX_PAIR[points >= 30] or (shorter and len(old) * GAIN > min(shorter)):
                     continue
-                last = old.iloc[-1] if len(old) else None
-                last_date = None if last is None else str(last["game_date"])
-                flags.append(
-                    Flag(
-                        day, join([pair.player_name, pair.player_name_2]), pair.team_abbreviation, pair.matchup,
-                        f"{int(pair.pts)} and {int(pair.pts_2)} pts", "teammates",
-                        "two teammates each with " + join([f"{points}+ points", *(f"{v}+ {n}" for _s, v, n in chosen)]),
-                        len(old), f"since {season_label(since)}",
-                        None if last is None else join([last["player_name"], last["player_name_2"]]), last_date,
-                        interest(len(old), 1 + (size - 1) / 2, day, last_date),
-                        bref_url(pair.matchup, day, int(pair.season)),
-                        None if last is None else bref_url(last["matchup"], last_date, int(last["season"])),
-                    )
+                names = {"pts", *(stat for stat, _v, _n in chosen)}
+                gone = past[(past["season"] < since) & (past["low_pts"] >= points)]
+                for stat, value, _noun in chosen:
+                    gone = gone[gone[f"low_{stat}"] >= value]
+                last, older = tail(old), tail(gone)
+                match = last if last is not None else older
+
+                def named(item: Any) -> tuple[str, str] | None:
+                    return None if item is None else (join([item["player_name"], item["player_name_2"]]), str(item["game_date"]))
+
+                known = named(last)
+                flag = Flag(
+                    day, join([pair.player_name, pair.player_name_2]), pair.team_abbreviation, pair.matchup,
+                    f"{int(pair.pts)} and {int(pair.pts_2)} pts", "teammates",
+                    "two teammates each with " + join([f"{points}+ points", *(f"{v}+ {n}" for _s, v, n in chosen)]),
+                    len(old), f"since {season_label(since)}", None, None,
+                    interest(len(old), 1 + (size - 1) / 2, day, None if known is None else known[1]),
+                    bref_url(pair.matchup, day, int(pair.season)),
+                    None if match is None else bref_url(match["matchup"], str(match["game_date"]), int(match["season"])),
                 )
+                flags.append(describe(history, flag, names, known, named(older), since))
     return flags
+
+
+def tail(frame: pd.DataFrame) -> Any:
+    return frame.iloc[-1] if len(frame) else None
 
 
 def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Flag]:
@@ -392,17 +464,10 @@ def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Fla
     before = known[: np.searchsorted(known, cut)]
     flags = []
     for item in history.stretches.for_line(row, won, before, cut):
-        last = item.last_row
-        last_date = None if last is None else str(history.dates[last])
         flags.append(
-            Flag(
-                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), item.kind, item.text,
-                item.players, f"since {season_label(item.since)}",
-                None if last is None else history.names[last], last_date,
-                interest(item.players, 1 + (item.parts - 1) / 3, row.game_date, last_date),
-                bref_url(row.matchup, row.game_date, row.season),
-                None if last is None else bref_url(history.games["matchup"].iat[last], last_date, int(history.seasons[last])),
-                counts_players=True,
+            row_flag(
+                history, row, item.kind, item.text, item.players, item.since, item.last_row, item.older_row,
+                set(item.stats), 1 + (item.parts - 1) / 3, players=True,
             )
         )
     return flags
@@ -553,27 +618,18 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
     kept: dict[frozenset, int] = {}
     flags: list[Flag] = []
 
-    def flag(kind: str, text: str, inside: np.ndarray, older: int | None, since: int, parts: int) -> None:
+    def flag(kind: str, text: str, inside: np.ndarray, older: int | None, since: int, parts: int, stats: set[str]) -> None:
         last = int(inside[-1]) if len(inside) else None
-        last_date = str(history.dates[last]) if last is not None else None
-        note = None
-        if last is None and older is not None:
-            note = f"{history.names[older]} on {history.dates[older]}"
         flags.append(
-            Flag(
-                row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), kind, text,
-                len(inside), f"since {season_label(since)}",
-                None if last is None else history.names[last], last_date,
-                interest(len(inside), parts, row.game_date, last_date),
-                bref_url(row.matchup, row.game_date, row.season),
-                None if last is None else bref_url(history.games["matchup"].iat[last], last_date, int(history.seasons[last])),
-                note,
-            )
+            row_flag(history, row, kind, text, len(inside), since, last, older, stats, float(parts))
         )
 
     for claim in line_claims(row, context):
-        since = history.since(set().union(*(stat_scope(name) for name, _op, _value in claim.conditions)))
+        stats = set().union(*(stat_scope(name) for name, _op, _value in claim.conditions))
+        since = history.since(stats)
         inside, older = history.earlier(history.matches(claim.conditions), since, cut)
+        if any(op == "<=" and name in {"tov", "min"} for name, op, _value in claim.conditions):
+            older = None  # Some old sources store a zero for a stat nobody kept.
         count = len(inside)
         kept[frozenset(claim.conditions)] = count
         if count > MAX_EARLIER[claim.parts] or (claim.final_only and not final):
@@ -587,7 +643,7 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
             )
             if count * GAIN > simpler or simpler < GAIN:
                 continue
-        flag(claim.kind, claim.text, inside, older, since, claim.parts)
+        flag(claim.kind, claim.text, inside, older, since, claim.parts, stats)
         # On a tie, lead with what people notice first.
         used = {name for name, _op, _value in claim.conditions}
         flags[-1].score += 0.5 * bool(used & {"pts", "triple"}) - 0.5 * len(used & {"ftm", "oreb"})
@@ -602,8 +658,37 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
         shorter, _ = history.earlier(np.flatnonzero(history.streaks[name] == length - 1), since, cut)
         if length % 5 and len(shorter) - 1 <= MAX_STREAKS:
             continue
-        flag("streak", f"{length} straight {name} in one season", inside, older, since, 1)
+        flag("streak", f"{length} straight {name} in one season", inside, older, since, 1, {STREAKS[name][2]})
     return flags
+
+
+def row_flag(
+    history: History, row: Any, kind: str, text: str, earlier: int, since: int, last: int | None,
+    older: int | None, stats: set[str], parts: float, *, players: bool = False,
+) -> Flag:
+    """One player's flag, scored by how rare it is, who did it last, and how good tonight was."""
+    match = last if last is not None else older
+
+    def named(index: int | None) -> tuple[str, str] | None:
+        return None if index is None else (history.names[index], str(history.dates[index]))
+
+    known = named(last)
+    score = interest(earlier, parts, row.game_date, None if known is None else known[1])
+    if match is not None and history.players[match] != row.player_id:
+        score += 1.5 * min(history.career_points.get(int(history.players[match]), 0) / 20000, 1)
+    if kind in RUNS:
+        score += max(-1.0, min(1.0, (row.pts + 0.7 * row.reb + row.ast - 38) / 15)) if row.pts == row.pts else 0
+        score -= 0.4 * len(stats & {"stl", "blk"})
+    flag = Flag(
+        row.game_date, row.player_name, row.team_abbreviation, row.matchup, box_line(row), kind, text,
+        earlier, f"since {season_label(since)}", None, None, score,
+        bref_url(row.matchup, row.game_date, row.season),
+        None if match is None else bref_url(
+            history.games["matchup"].iat[match], str(history.dates[match]), int(history.seasons[match])
+        ),
+        counts_players=players,
+    )
+    return describe(history, flag, stats, known, named(older), since)
 
 
 def box_line(row: Any) -> str:
@@ -666,37 +751,74 @@ def scan_teams(history: History, tonight: pd.DataFrame, day: str, *, final: bool
             old = past[mask]
             if len(old) > MAX_TEAM:
                 continue
-            last = old.iloc[-1] if len(old) else None
-            last_who = None
-            if last is not None:
+            gone = past[past["season"] < since]
+            for name, op, value in conditions:
+                gone = gone[gone[name] >= value] if op == ">=" else gone.iloc[:0]
+            last, older = tail(old), tail(gone)
+            match = last if last is not None else older
+
+            def named(item: Any) -> tuple[str, str] | None:
+                if item is None:
+                    return None
                 if kind == "team":
-                    last_who = str(last["team_abbreviation"])
-                else:
-                    stem = "pts" if conditions[0][0] == "duo" else conditions[0][0][:-1]
-                    count = 3 if conditions[0][0] == "pts3" else 2
-                    last_who = join([str(last[f"{stem}{rank + 1}_name"]) for rank in range(count)])
-            last_date = None if last is None else str(last["game_date"])
-            flags.append(
-                Flag(
-                    day, who, team.team_abbreviation, team.matchup, f"{team.team_abbreviation} {int(team.score)}",
-                    kind, text, len(old), f"since {season_label(since)}", last_who, last_date,
-                    interest(len(old), 1, day, last_date), bref_url(team.matchup, day, int(team.season)),
-                    None if last is None else bref_url(last["matchup"], last_date, int(last["season"])),
-                )
+                    return str(item["team_abbreviation"]), str(item["game_date"])
+                stem = "pts" if conditions[0][0] == "duo" else conditions[0][0][:-1]
+                count = 3 if conditions[0][0] == "pts3" else 2
+                return join([str(item[f"{stem}{rank + 1}_name"]) for rank in range(count)]), str(item["game_date"])
+
+            known = named(last)
+            flag = Flag(
+                day, who, team.team_abbreviation, team.matchup, f"{team.team_abbreviation} {int(team.score)}",
+                kind, text, len(old), f"since {season_label(since)}", None, None,
+                interest(len(old), 1, day, None if known is None else known[1]),
+                bref_url(team.matchup, day, int(team.season)),
+                None if match is None else bref_url(match["matchup"], str(match["game_date"]), int(match["season"])),
             )
+            flags.append(describe(history, flag, {scope}, known, named(older), since))
     return flags
+
+
+def too_recent(item: Flag) -> bool:
+    if item.last_date is None or item.earlier < 2:
+        return False
+    return (date.fromisoformat(item.game_date) - date.fromisoformat(item.last_date)).days < STALE_DAYS
 
 
 def rank(flags: list[Flag], top: int) -> list[Flag]:
     """Best claim per player or group, the next two as extras, best stories first."""
     best: dict[tuple[str, str], Flag] = {}
+    flags = [item for item in flags if not too_recent(item)]
     for item in sorted(flags, key=lambda flag: (-flag.score, flag.who, flag.claim)):
         key = (item.team, item.who)
         if key not in best:
             best[key] = item
         elif len(best[key].also) < 2 and item.kind != best[key].kind:
             best[key].also.append(f"{item.claim}: {item.sentence()}")
-    return sorted(best.values(), key=lambda flag: (-flag.score, flag.who))[:top]
+    ranked = sorted(best.values(), key=lambda flag: (-flag.score, flag.who))[:top]
+    for item in ranked[:POST_PER_NIGHT]:
+        item.pick = item.score >= POST_SCORE
+    return ranked
+
+
+class Memory:
+    """What was already flagged, so the same story does not run every night."""
+
+    def __init__(self) -> None:
+        self.told: dict[tuple[str, str], tuple[str, float]] = {}
+
+    def fresh(self, flags: list[Flag]) -> list[Flag]:
+        kept = []
+        for item in flags:
+            day, score = self.told.get((item.who, item.family), ("", 0.0))
+            recent = day and (date.fromisoformat(item.game_date) - date.fromisoformat(day)).days < REPEAT_DAYS
+            upgraded = item.score >= POST_SCORE > score  # A "maybe" never blocks a real one.
+            if not recent or upgraded or item.score >= score + CLEARLY_BETTER:
+                kept.append(item)
+        return kept
+
+    def remember(self, shown: list[Flag]) -> None:
+        for item in shown:
+            self.told[item.who, item.family] = (item.game_date, item.score)
 
 
 def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> list[Flag]:
@@ -720,10 +842,15 @@ def scan_games(history: History, games: pd.DataFrame, *, final: bool = True) -> 
 
 
 def scan_range(history: History, start: str, end: str, *, top: int = 5) -> dict[str, list[Flag]]:
-    days = [str(day) for day in np.unique(history.dates) if start <= day <= end]
-    return {
-        day: rank(scan_games(history, history.games[history.dates == day]), top) for day in days
-    }
+    """Flags for each night. The week before is scanned too, so repeats are caught on day one."""
+    warm = str(date.fromisoformat(start) - timedelta(days=REPEAT_DAYS))
+    memory, nights = Memory(), {}
+    for day in (str(day) for day in np.unique(history.dates) if warm <= day <= end):
+        shown = rank(memory.fresh(scan_games(history, history.games[history.dates == day])), top)
+        memory.remember(shown)
+        if day >= start:
+            nights[day] = shown
+    return nights
 
 
 def season_of(day: str) -> int:
@@ -775,9 +902,11 @@ def format_flags(by_day: dict[str, list[Flag]], lines: dict[str, int] | None = N
             continue
         out.append(f"{day}{size}")
         for item in flags:
-            out.append(f"  {item.who} ({item.matchup}): {item.claim}")
-            out.append(f"      {item.line}")
-            out.append(f"      {item.sentence()}")
+            out.append(f"  {'POST THIS' if item.pick else 'maybe'}: {item.who} ({item.matchup}), {item.claim}")
+            out.append(f"      {item.wording}")
+            out.append(f"      {item.line} | {item.count()}")
+            if item.check_first:
+                out.append(f"      CHECK FIRST: {item.check_first}")
             for extra in item.also:
                 out.append(f"      also: {extra}")
             if item.check_url:
@@ -811,4 +940,5 @@ def run(
         )
     total = sum(len(flags) for flags in by_day.values())
     span = f"History: {len(history.games):,} player-games, {history.dates[0]} to {history.dates[-1]}."
-    return format_flags(by_day, lines) + f"\n\n{total} flags. {span}\nCheck each one by hand before posting."
+    picks = sum(item.pick for flags in by_day.values() for item in flags)
+    return format_flags(by_day, lines) + f"\n\n{total} flags, {picks} marked POST THIS. {span}\nCheck each one by hand before posting."
