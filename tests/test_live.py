@@ -306,7 +306,7 @@ class LiveDecisionTests(HistoryCase):
         chosen = result.selection.chosen
         assert chosen is not None
         assert result.scope is not None
-        self.assertEqual(chosen.phrase, "10 blocks")
+        self.assertEqual(chosen.phrase, "3 blocks")
         self.assertEqual(chosen.prior_games, 1)
         self.assertEqual(chosen.prior_players, 1)
         self.assertEqual(chosen.last_player_name, "Reliable")
@@ -549,6 +549,285 @@ class SameDayTests(HistoryCase):
         assert chosen is not None
         self.assertEqual(result.same_day.tip_time, "09:30:00")
         self.assertEqual(chosen.last_player_name, "Later Tip")
+
+    def test_unpadded_stored_tip_sorts_as_a_clock_time(self) -> None:
+        connection = self.open_sqlite(
+            [
+                game(
+                    player_id=1,
+                    player_name="Morning",
+                    game_id="g-morning",
+                    game_date="2026-12-21",
+                    season=2027,
+                    pts=40,
+                    tip_time="9:05",
+                ),
+                game(
+                    player_id=2,
+                    player_name="Evening",
+                    game_id="g-evening",
+                    game_date="2026-12-21",
+                    season=2027,
+                    pts=40,
+                    tip_time="19:00",
+                ),
+            ],
+            tip_column=True,
+        )
+        result = check_live_line(
+            connection,
+            live(pts=40, game_date="2026-12-21", tip_time="20:00"),
+        )
+        matched = [
+            combo
+            for combo in result.scored
+            if combo.phrase == "40 points"
+        ]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].prior_games, 2)
+        self.assertEqual(matched[0].last_player_name, "Evening")
+
+    def test_missing_stat_in_a_window_does_not_count_as_zero(self) -> None:
+        rows = []
+        for index in range(5):
+            rows.append(
+                game(
+                    player_id=7,
+                    player_name="Gap Player",
+                    game_id=f"gap-{index}",
+                    game_date=f"2024-01-{index + 1:02d}",
+                    season=2024,
+                    pts=None if index == 4 else 50,
+                    stl=0,
+                    fg3m=0,
+                    ftm=0,
+                )
+            )
+        for index in range(4):
+            rows.append(
+                game(
+                    player_id=8,
+                    player_name="Live",
+                    game_id=f"live-{index}",
+                    game_date=f"2026-12-{index + 1:02d}",
+                    season=2027,
+                    pts=40,
+                    stl=0,
+                    fg3m=0,
+                    ftm=0,
+                )
+            )
+        connection = self.open_sqlite(rows)
+        result = check_live_line(
+            connection,
+            PlayerLine(
+                player_name="Live",
+                player_id=8,
+                game_date="2026-12-21",
+                pts=40,
+                reb=2,
+                ast=2,
+                stl=0,
+                blk=0,
+                fg3m=0,
+                ftm=0,
+            ),
+        )
+        windows = [
+            combo
+            for combo in result.scored
+            if "last 5 games" in combo.phrase and "200 points" in combo.phrase
+        ]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].prior_games, 0)
+
+    def test_return_paired_with_zero_turnovers_sees_the_historical_total(self) -> None:
+        rows = [
+            game(
+                player_id=4,
+                player_name="Came Back",
+                team_abbreviation="GSW",
+                game_id="before",
+                game_date="2026-11-01",
+                season=2027,
+                pts=12,
+                tov=1,
+            )
+        ]
+        for index in range(5):
+            rows.append(
+                game(
+                    player_id=90 + index,
+                    player_name=f"Teammate {index}",
+                    team_abbreviation="GSW",
+                    game_id=f"miss-{index}",
+                    game_date=f"2026-11-{index + 10:02d}",
+                    season=2027,
+                    pts=10,
+                )
+            )
+        rows.append(
+            game(
+                player_id=4,
+                player_name="Came Back",
+                team_abbreviation="GSW",
+                game_id="return",
+                game_date="2026-11-20",
+                season=2027,
+                pts=48,
+                ast=4,
+                tov=0,
+            )
+        )
+        rows.append(
+            game(
+                player_id=5,
+                player_name="Also Back",
+                team_abbreviation="BOS",
+                game_id="bos-before",
+                game_date="2026-11-01",
+                season=2027,
+                pts=11,
+                tov=2,
+            )
+        )
+        for index in range(5):
+            rows.append(
+                game(
+                    player_id=80 + index,
+                    player_name=f"Celtic {index}",
+                    team_abbreviation="BOS",
+                    game_id=f"bos-miss-{index}",
+                    game_date=f"2026-11-{index + 10:02d}",
+                    season=2027,
+                    pts=9,
+                )
+            )
+        rows.append(
+            game(
+                player_id=5,
+                player_name="Also Back",
+                team_abbreviation="BOS",
+                game_id="bos-return",
+                game_date="2026-11-20",
+                season=2027,
+                pts=46,
+                ast=3,
+                tov=3,
+            )
+        )
+        rows.append(
+            game(
+                player_id=30,
+                player_name="Live",
+                team_abbreviation="NYK",
+                game_id="nyk-prev",
+                game_date="2026-11-01",
+                season=2027,
+                pts=15,
+                tov=2,
+            )
+        )
+        for index in range(5):
+            rows.append(
+                game(
+                    player_id=70 + index,
+                    player_name=f"Knick {index}",
+                    team_abbreviation="NYK",
+                    game_id=f"nyk-miss-{index}",
+                    game_date=f"2026-11-{index + 10:02d}",
+                    season=2027,
+                    pts=10,
+                )
+            )
+        connection = self.open_sqlite(rows)
+        result = check_live_line(
+            connection,
+            PlayerLine(
+                player_name="Live",
+                player_id=30,
+                team_abbreviation="NYK",
+                game_date="2026-12-07",
+                pts=47,
+                reb=3,
+                ast=4,
+                stl=1,
+                blk=0,
+                fg3m=5,
+                ftm=6,
+                tov=0,
+                season=2027,
+            ),
+        )
+        paired = [
+            combo
+            for combo in result.scored
+            if combo.phrase
+            == "45 points in the first game back after missing at least 5 team games and 0 turnovers"
+        ]
+        self.assertEqual(len(paired), 1)
+        self.assertEqual(paired[0].prior_games, 1)
+        self.assertEqual(paired[0].last_player_name, "Came Back")
+
+    def test_a_line_stat_missing_from_the_table_does_not_abort(self) -> None:
+        connection = self.open_sqlite([game()])
+        connection.execute("ALTER TABLE player_games DROP COLUMN tov")
+        connection.commit()
+        result = check_live_line(
+            connection,
+            live(pts=18, tov=0, game_date="2026-12-21"),
+        )
+        self.assertIn(result.decision, {"FLAG", "SKIP"})
+
+    def test_a_lower_scoring_teammate_can_share_the_rare_mark(self) -> None:
+        connection = self.open_sqlite(
+            [
+                game(
+                    player_id=10,
+                    player_name="Star",
+                    team_abbreviation="LAL",
+                    game_id="g-live",
+                    game_date="2026-12-17",
+                    season=2027,
+                    pts=38,
+                    fg3m=1,
+                ),
+                game(
+                    player_id=11,
+                    player_name="Shooter",
+                    team_abbreviation="LAL",
+                    game_id="g-live",
+                    game_date="2026-12-17",
+                    season=2027,
+                    pts=14,
+                    fg3m=8,
+                ),
+            ]
+        )
+        result = check_live_line(
+            connection,
+            PlayerLine(
+                player_name="Luka",
+                player_id=12,
+                team_abbreviation="LAL",
+                game_id="g-live",
+                game_date="2026-12-17",
+                pts=40,
+                reb=5,
+                ast=6,
+                stl=1,
+                blk=0,
+                fg3m=8,
+                ftm=4,
+            ),
+        )
+        shared = [
+            combo
+            for combo in result.scored
+            if "teammates" in combo.phrase and "threes" in combo.phrase
+        ]
+        self.assertTrue(shared)
+        self.assertTrue(any(combo.prior_games == 0 for combo in shared))
 
 
 class DuckDBHistoryTests(unittest.TestCase):

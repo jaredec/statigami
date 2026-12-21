@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 
 # Round scoring, rebound, and assist lines are what a person would say.
 # Steals, blocks, and threes step by one because the spoken line is the integer.
@@ -268,6 +269,8 @@ class ScoredCombo:
     # Seasons of the games included in ``prior_games``. None means the caller
     # did not record them, and comparisons fall back to ``prior_games``.
     match_seasons: tuple[int, ...] | None = None
+    # Compact season histogram. Used when the match list would be huge.
+    season_counts: tuple[tuple[int, int], ...] | None = None
 
     @property
     def parts(self) -> int:
@@ -394,13 +397,25 @@ def _rate_facts(line: Mapping[str, object]) -> list[Fact]:
 
 
 def mark_stale(last_date: str | None, as_of: str | None) -> bool:
-    """True when the last earlier match is at least ``STALE_YEARS`` before ``as_of``."""
-    if not last_date or not as_of or len(last_date) < 4 or len(as_of) < 4:
+    """True when the last earlier match is at least ``STALE_YEARS`` before ``as_of``.
+
+    The comparison is the calendar date, not the year numbers. A match on
+    2016-12-31 is not yet 10 years before 2026-01-02.
+    """
+    if not last_date or not as_of or len(last_date) < 10 or len(as_of) < 10:
         return False
     try:
-        return int(as_of[:4]) - int(last_date[:4]) >= STALE_YEARS
+        last = date.fromisoformat(last_date[:10])
+        current = date.fromisoformat(as_of[:10])
+        cutoff = current.replace(year=current.year - STALE_YEARS)
     except ValueError:
-        return False
+        try:
+            current = date.fromisoformat(as_of[:10])
+            cutoff = current.replace(year=current.year - STALE_YEARS, day=28)
+            last = date.fromisoformat(last_date[:10])
+        except ValueError:
+            return False
+    return last <= cutoff
 
 
 def window_fact(columns: Sequence[str], thresholds: Sequence[int], n_games: int) -> Fact:
@@ -507,6 +522,20 @@ def led_fact(columns: Sequence[str]) -> Fact:
         columns=tuple(columns),
         in_combo_pool=False,
     )
+
+
+def return_facts(points: int, missed_team_games: int) -> tuple[Fact, ...]:
+    """Every absence from 5 up to the actual gap, at the same point rung.
+
+    A 9-game absence is also a 5-game absence. The looser claim stays in the
+    comparison so an equal count keeps the shorter gap.
+    """
+    found: list[Fact] = []
+    for gap in range(MIN_MISSED_TEAM_GAMES, missed_team_games + 1):
+        fact = return_fact(points, gap)
+        if fact is not None:
+            found.append(fact)
+    return tuple(found)
 
 
 def return_fact(points: int, missed_team_games: int) -> Fact | None:
@@ -746,7 +775,7 @@ def select_combo(
     ))
     eligible = sorted(
         (combo for combo in scored if _rare_enough(combo, max_prior)),
-        key=lambda combo: (combo.parts, combo.prior_games, combo.phrase),
+        key=lambda combo: (combo.parts, combo.prior_games, _looseness(combo), combo.phrase),
     )
     kept: list[ScoredCombo] = []
     dominated: list[tuple[ScoredCombo, str]] = []
@@ -774,7 +803,10 @@ def select_combo(
     chosen = None
     reason = None
     if kept:
-        chosen = min(kept, key=lambda combo: (combo.prior_games, combo.parts, combo.phrase))
+        chosen = min(
+            kept,
+            key=lambda combo: (combo.prior_games, combo.parts, combo.phrase),
+        )
     elif not scored:
         reason = "No stat on this line clears a notable threshold."
     elif not eligible:
@@ -799,6 +831,19 @@ def select_combo(
     )
 
 
+def _looseness(combo: ScoredCombo) -> tuple[int, ...]:
+    """Smaller means a less strict bar, so it is decided before a tighter phrase."""
+    bits: list[int] = []
+    for fact in sorted(combo.facts, key=lambda item: (item.order, item.key)):
+        if fact.kind == "low":
+            bits.append(-fact.threshold)
+        elif fact.kind == "return":
+            bits.append(fact.missed_games)
+        else:
+            bits.append(fact.threshold)
+    return tuple(bits)
+
+
 def _rare_enough(combo: ScoredCombo, max_prior: int) -> bool:
     """Never, only a few times, or the last time was years ago."""
     return combo.prior_games <= max_prior or combo.stale
@@ -815,6 +860,8 @@ def _comparison_games(simpler: ScoredCombo, richer: ScoredCombo) -> int:
         return simpler.prior_games
     if simpler.scope_since is not None and simpler.scope_since >= floor:
         return simpler.prior_games
+    if simpler.season_counts is not None:
+        return sum(count for season, count in simpler.season_counts if season >= floor)
     if simpler.match_seasons is None:
         return simpler.prior_games
     return sum(1 for season in simpler.match_seasons if season >= floor)

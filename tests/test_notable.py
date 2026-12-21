@@ -10,7 +10,9 @@ from statigami.notable import (
     facts_for_line,
     gain_worth_it,
     phrase,
+    mark_stale,
     return_fact,
+    return_facts,
     select_combo,
 )
 
@@ -151,6 +153,32 @@ class SelectionTests(unittest.TestCase):
         self.assertIsNotNone(chosen)
         assert chosen is not None
         self.assertEqual(chosen.phrase, "50 points and 15 rebounds")
+
+    def test_equal_count_keeps_the_lower_mark(self) -> None:
+        low = ScoredCombo(
+            facts=(Fact(key="blk>=3", kind="stat", threshold=3, label="3 blocks", order=0, column="blk"),),
+            phrase="3 blocks",
+            prior_games=1,
+            prior_players=1,
+        )
+        high = ScoredCombo(
+            facts=(Fact(key="blk>=10", kind="stat", threshold=10, label="10 blocks", order=0, column="blk"),),
+            phrase="10 blocks",
+            prior_games=1,
+            prior_players=1,
+        )
+        selection = select_combo([high, low], max_prior=25)
+        assert selection.chosen is not None
+        self.assertEqual(selection.chosen.phrase, "3 blocks")
+
+    def test_stale_uses_the_full_date(self) -> None:
+        self.assertFalse(mark_stale("2016-12-31", "2026-01-02"))
+        self.assertTrue(mark_stale("2016-01-02", "2026-01-02"))
+        self.assertFalse(mark_stale("2016-01-03", "2026-01-02"))
+
+    def test_return_facts_include_the_shorter_gaps(self) -> None:
+        gaps = [fact.missed_games for fact in return_facts(47, 7)]
+        self.assertEqual(gaps, [5, 6, 7])
 
     def test_equal_rarity_keeps_the_shorter_line(self) -> None:
         selection = select_combo(
