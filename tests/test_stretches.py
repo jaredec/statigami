@@ -127,6 +127,49 @@ class StretchTests(unittest.TestCase):
         self.assertEqual(item.wording, "first since Old Great on January 10, 1972")
         self.assertIsNone(item.check_first)
 
+    def test_his_own_earlier_stretch_counts(self) -> None:
+        harden = run_of(2, "Harden", 2010, 5, pts=34, ast=12)
+        before = run_of(1, "Now", 2012, 5, pts=35, ast=12)
+        mine = run_of(1, "Now", 2015, 4, pts=33, ast=11)
+        tonight = game("2015-01-05", pts=33, ast=11, team_abbreviation="T1", player_name="Now")
+        item = find(flags(history(*harden, *before, *mine), tonight), "over his last 5 games")
+        self.assertEqual(
+            item.wording, "nobody else since Harden on January 5, 2010. He last did it himself on January 5, 2012"
+        )
+        fresh = find(flags(history(*harden, *mine), tonight), "over his last 5 games")
+        self.assertEqual(fresh.wording, "first to reach that since Harden on January 5, 2010")
+        self.assertLess(item.score, fresh.score)
+        # When the other man did it last, his own older one changes nothing.
+        later = run_of(2, "Harden", 2013, 5, pts=34, ast=12)
+        item = find(flags(history(*before, *later, *mine), tonight), "over his last 5 games")
+        self.assertEqual((item.wording, item.own_date), ("first to reach that since Harden on January 5, 2013", None))
+        # Nobody else at all.
+        first_ever = run_of(90, "First", 1947, 1)
+        item = find(flags(history(*first_ever, *before, *mine), tonight), "over his last 5 games")
+        self.assertEqual(item.wording, "only player in NBA history to do it. He last did it on January 5, 2012")
+
+    def test_his_own_earlier_streak_counts(self) -> None:
+        others = [row for p in range(20, 24) for row in run_of(p, f"P{p}", 2010, 7, pts=31, reb=6, ast=6)]
+        harden = run_of(2, "Harden", 2011, 8, pts=31, reb=6, ast=6)
+        before = run_of(1, "Now", 2012, 9, pts=31, reb=6, ast=6)
+        mine = run_of(1, "Now", 2015, 7, pts=31, reb=6, ast=6)
+        tonight = game("2015-01-08", pts=31, reb=6, ast=6, team_abbreviation="T1", player_name="Now")
+        item = find(flags(history(*others, *harden, *before, *mine), tonight), "8 straight games")
+        self.assertEqual(
+            item.wording, "nobody else since Harden on January 8, 2011. He last did it himself on January 8, 2012"
+        )
+
+    def test_blocks_over_a_stretch_say_on_record_only_when_needed(self) -> None:
+        first_ever = run_of(90, "First", 1947, 1)
+        mine = run_of(1, "Now", 2015, 4, pts=36, blk=5)
+        tonight = game("2015-01-05", pts=36, blk=5, team_abbreviation="T1", player_name="Now")
+        item = find(flags(history(*first_ever, *mine), tonight), "blocks over his last 5 games")
+        self.assertEqual(item.wording, "first in NBA history")
+        wilt = run_of(13, "Wilt", 1962, 5, pts=50, blk=None)
+        item = find(flags(history(*first_ever, *wilt, *mine), tonight), "blocks over his last 5 games")
+        self.assertEqual(item.wording, "only one on record")
+        self.assertIn("Wilt had the other numbers in 1961-62, before blocks were counted", item.why_record)
+
     def test_contrived_averages_are_dropped(self) -> None:
         recent = [*run_of(90, "First", 2005, 1), *run_of(2, "Recent", 2012, 10, pts=36)]
         mine = run_of(1, "Now", 2015, 9, pts=36)

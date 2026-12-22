@@ -38,6 +38,13 @@ def find(found, words: str):
     return next((item for item in found if words.replace("+", "") in item.claim.replace("+", "")), None)
 
 
+# Plenty of games with two of the three numbers, so all three together is the story.
+NEAR = [
+    game(f"2010-0{month}-{n:02d}", season=2010, player_id=50 + 10 * month + n, **{"pts": 52, "ast": 11, "tov": 0, **short})
+    for month, short in ((1, {"pts": 9}), (2, {"ast": 2}), (3, {"tov": 3})) for n in range(1, 5)
+]
+
+
 class ScanTests(unittest.TestCase):
     def test_counts_only_earlier_dates_and_names_the_last_one(self) -> None:
         past = history(
@@ -140,8 +147,9 @@ class ScanTests(unittest.TestCase):
         self.assertIsNone(item.check_first)
         item = find(flags(history(start), game("2015-01-01", pts=82)), "80+ points")
         self.assertEqual((item.wording, item.check_first), ("first in NBA history", None))
+        self.assertEqual(item.sentence(), "first in NBA history")
         item = find(flags(history(start), game("2015-01-01", blk=12)), "12+ blocks")
-        self.assertEqual(item.wording, "first in NBA history (steals and blocks tracked since 1973-74)")
+        self.assertEqual(item.wording, "only one on record")
         self.assertIsNone(item.check_first)
         item = find(flags(history(game("2010-01-01", season=2010)), game("2015-01-01", pts=82)), "80+ points")
         self.assertNotIn("history", item.wording)
@@ -226,8 +234,28 @@ class ScanTests(unittest.TestCase):
     def test_old_zeros_for_turnovers_are_not_a_match(self) -> None:
         start = game("1946-11-01", season=1947, player_id=90)
         wilt = game("1968-01-01", season=1968, player_id=13, player_name="Wilt", pts=53, ast=14, tov=0)
-        item = find(flags(history(start, wilt), game("2015-01-01", pts=52, ast=11, tov=0)), "0 turnovers")
-        self.assertIn("turnovers tracked since 1977-78", item.wording)
+        item = find(flags(history(start, *NEAR, wilt), game("2015-01-01", pts=52, ast=11, tov=0)), "assists and 0 turnovers")
+        self.assertEqual(item.wording, "only one on record")
+        self.assertIn("Wilt had the other numbers on January 1, 1968, before turnovers were counted", item.why_record)
+
+    def test_nba_history_when_nobody_had_the_other_numbers(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        short = game("1968-01-01", season=1968, player_id=13, player_name="Short", pts=53, ast=9, tov=0)
+        item = find(flags(history(start, *NEAR, short), game("2015-01-01", pts=52, ast=11, tov=0)), "assists and 0 turnovers")
+        self.assertEqual((item.wording, item.why_record), ("first in NBA history", None))
+        # A missing assist count means nobody can rule him out.
+        blank = {**short, "player_name": "Blank", "ast": None}
+        item = find(flags(history(start, *NEAR, blank), game("2015-01-01", pts=52, ast=11, tov=0)), "assists and 0 turnovers")
+        self.assertEqual(item.wording, "only one on record")
+        self.assertIn("Blank may have had", item.why_record)
+
+    def test_threes_never_need_a_tracking_caveat(self) -> None:
+        start = game("1946-11-01", season=1947, player_id=90)
+        zero = game("1968-01-01", season=1968, player_id=13, pts=60, fg3m=0)
+        past = history(start, zero)
+        self.assertEqual(past.before_tracking((("stl", ">=", 6.0), ("fg3m", ">=", 9.0))), "")
+        self.assertIn("had the other numbers", past.before_tracking((("stl", ">=", 6.0), ("pts", ">=", 40.0))))
+        self.assertIsNone(past.before_tracking((("stl", ">=", 6.0),)))
 
     def test_repeats_wait_a_week_unless_better(self) -> None:
         def item(day: str, score: float) -> Flag:
@@ -248,7 +276,11 @@ class ScanTests(unittest.TestCase):
     def test_rare_but_recent_says_how_rare(self) -> None:
         past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12) for d in (2, 3)))
         item = find(flags(past, game("2015-01-01", blk=12)), "12 blocks")
-        self.assertEqual(item.wording, "only the 3rd time since 2014-15, last by P3 on December 3, 2014")
+        self.assertEqual(item.wording, "only the 3rd time in the games on file, last by P3 on December 3, 2014")
+        long_ago = game("1995-01-01", season=1995, player_id=90)
+        past = history(long_ago, *(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12) for d in (2, 3)))
+        item = find(flags(past, game("2015-01-01", blk=12)), "12 blocks")
+        self.assertEqual(item.wording, "only the 3rd time in more than 20 years, last by P3 on December 3, 2014")
 
     def test_scoring_on_few_shots(self) -> None:
         past = history(game("1999-11-19", season=2000, player_id=34, player_name="Shaq", pts=41, fga=13, fgm=12))

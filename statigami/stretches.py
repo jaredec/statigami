@@ -91,6 +91,10 @@ class Found:
     older_row: int | None = None
     # Old players who could match but are missing a number. Empty means ruled out.
     gaps: list[str] | None = None
+    # His own latest earlier match, from a separate stretch.
+    own_row: int | None = None
+    # Someone who had the other numbers before steals and blocks were counted. Empty means nobody.
+    untracked: str | None = None
 
 
 class Table:
@@ -120,6 +124,16 @@ class Table:
             return 0, None
         return len(np.unique(self.players[start:end][hits])), int(self.rows[start + hits[-1]])
 
+    def own(self, wanted: dict[int, float], before: int, player: int, number: int | None) -> int | None:
+        """His own latest match that ended before this stretch began."""
+        end = np.searchsorted(self.rows, before)
+        mask = self.players[:end] == player
+        if number is not None and self.games is not None:
+            mask &= self.games[:end] == number
+        for column, value in wanted.items():
+            mask &= self.values[:end, column] >= value - 1e-6
+        hits = np.flatnonzero(mask)
+        return int(self.rows[hits[-1]]) if len(hits) else None
 
     def possible(self, wanted: dict[int, float], since: int, player: int, number: int | None, after: int | None, history: Any) -> list[str]:
         """Best-case totals from the old seasons. Whoever is not here is ruled out."""
@@ -149,6 +163,34 @@ class Table:
             mask &= self.values[:end, column] >= value - 1e-6
         hits = np.flatnonzero(mask)
         return int(self.rows[hits[-1]]) if len(hits) else None
+
+
+LATE = tuple(STAT_NAMES.index(name) for name in ("stl", "blk"))
+
+
+class Untracked:
+    """Totals from before steals and blocks were counted, with other blanks at their best case."""
+
+    def __init__(self, best: np.ndarray, known: np.ndarray, rows: np.ndarray, games: np.ndarray | None) -> None:
+        self.best, self.known, self.rows, self.games = best, known, rows, games
+
+    def rival(self, wanted: dict[int, float], number: int | None, history: Any) -> str | None:
+        if not any(column in LATE for column in wanted) or STAT_NAMES.index("fg3m") in wanted:
+            return ""  # Threes came later, so nobody had them before steals and blocks were counted.
+        rest = {column: value for column, value in wanted.items() if column not in LATE}
+        if not rest:
+            return None
+        right = np.ones(len(self.rows), bool) if number is None else self.games == number
+        possible, sure = right.copy(), right.copy()
+        for column, value in rest.items():
+            possible &= self.best[:, column] >= value - 1e-6
+            sure &= self.known[:, column] >= value - 1e-6
+        hits = np.flatnonzero(sure if sure.any() else possible)
+        if not len(hits):
+            return ""
+        row = int(self.rows[hits[np.argmax(self.best[hits, 0])]])
+        season = int(history.seasons[row])
+        return f"{history.names[row]} {'had' if sure.any() else 'may have had'} the other numbers in {season - 1}-{season % 100:02d},"
 
 
 class Stretches:
@@ -205,6 +247,17 @@ class Stretches:
             out[((blank[index + 1] - blank[first]) > 0) & (season >= max(SINCE.values()))[:, None]] = np.nan
             return out
 
+        early = season < OFFICIAL["stl"]
+
+        def before_counting(first: np.ndarray, keep: np.ndarray, number: np.ndarray | None) -> Untracked:
+            keep = keep & early
+            start, end = first[keep], index[keep] + 1
+            return Untracked(
+                best_total[end] - best_total[start], total[end] - total[start], order[keep],
+                None if number is None else number[keep],
+            )
+
+        self.untracked: dict[int, Untracked] = {}
         self.spans = {}
         self.best_tables: dict[int, Table] = {}
         for size in SPANS:
@@ -213,6 +266,7 @@ class Stretches:
             self.spans[size] = Table(values, order[keep], history, SPAN, size)
             high, gappy = best_sums(np.maximum(index - size + 1, 0))
             self.best_tables[id(self.spans[size])] = Table(high[keep & gappy], order[keep & gappy], history, SPAN, size)
+            self.untracked[id(self.spans[size])] = before_counting(np.maximum(index - size + 1, 0), keep, None)
 
         def opening(first: np.ndarray, keep: np.ndarray, shape: Shape) -> Table:
             number = index - first + 1
@@ -220,6 +274,7 @@ class Stretches:
             table = Table(sums(first)[keep], order[keep], history, shape, number[keep])
             high, gappy = best_sums(first)
             self.best_tables[id(table)] = Table(high[keep & gappy], order[keep & gappy], history, shape, number[keep & gappy])
+            self.untracked[id(table)] = before_counting(first, keep, number)
             return table
 
         self.starts = opening(self.season_start, np.ones(len(order), bool), START)
@@ -273,11 +328,14 @@ class Stretches:
                     return
             players, _score, wanted, since, last = now
             older = table.older(wanted, since, row.player_id, number) if last is None else None
-            gaps = None
+            gaps = untracked = None
             if last is None:
                 gaps = self.best_tables[id(table)].possible(wanted, since, row.player_id, number, older, history)
+                if older is None:
+                    untracked = self.untracked[id(table)].rival(wanted, number, history)
             names = tuple(STAT_NAMES[column] for column in wanted)
-            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last, names, older, gaps))
+            own = table.own(wanted, int(past[first]) if first < len(past) else cut, row.player_id, number)
+            found.append(Found(kind, words(wanted, size), players, len(wanted), since, last, names, older, gaps, own, untracked))
 
         for size in SPANS:
             if len(log) - opened >= size:
@@ -363,11 +421,13 @@ class Stretches:
             if players > MAX_PLAYERS or (earlier <= MAX_PLAYERS and (players > 0 or earlier == 0)):
                 continue  # Not rare, or it was already this rare a game ago.
             old = np.flatnonzero(~inside & (lengths[:end] == length) & ~mine) if not len(now) else now[:0]
+            same = np.flatnonzero((lengths[:end] == length) & mine)  # Only an earlier run got this long.
             words = " / ".join(f"{value}+ {NOUN[name]}" for name, value in marks)
             item = Found(
                 "streak", f"{length} straight games with {words}", players, len(marks), since,
                 int(rows[now[-1]]) if len(now) else None, tuple(name for name, _value in marks),
                 int(rows[old[-1]]) if len(old) else None,
+                own_row=int(rows[same[-1]]) if len(same) else None,
             )
             score = -players - 0.3 * len(marks) + 0.2 * length + marks[0][1] / 20
             if best is None or score > best[0]:
