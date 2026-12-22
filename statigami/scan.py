@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from statigami.db import open_history, require_games
-from statigami.stretches import Stretches
+from statigami.stretches import Stretches, streak_mark
 
 STATS = (
     "min", "pts", "reb", "ast", "stl", "blk", "fg3m", "fgm", "fga", "ftm",
@@ -85,6 +85,8 @@ START_REPEAT_DAYS = 60
 START_YEARS = 20
 # The same kind of flag on the same player waits this long, unless it is clearly better.
 REPEAT_DAYS = 7
+# "Over his last five games" is a slow story, so the same player waits longer.
+TOTALS_REPEAT_DAYS = 21
 # "First since" someone last month is not a story, unless only one has ever done it.
 STALE_DAYS = 365
 STALE_BUT_RARE = 8
@@ -130,6 +132,8 @@ class Claim:
     parts: int = 1
     # True when a later play can undo it, such as zero turnovers.
     final_only: bool = False
+    # Wider and narrower ways to say one thing. The widest that is just as rare wins.
+    group: str = ""
 
 
 @dataclass
@@ -176,6 +180,8 @@ class Flag:
         """Flags in one family tell the same story, so they should not repeat nightly."""
         if self.kind in STARTS:
             return "start"
+        if self.kind == "streak":
+            return "streak"
         if self.kind in RUNS:
             return "run"
         return self.kind if self.kind == "teammates" else f"{self.kind}:{','.join(self.stats)}"
@@ -831,8 +837,8 @@ def stat_scope(name: str) -> set[str]:
 def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
     claims: list[Claim] = []
 
-    def one(kind: str, text: str, *conditions: tuple[str, str, float], final: bool = False) -> None:
-        claims.append(Claim(kind, text, tuple(conditions), 1, final))
+    def one(kind: str, text: str, *conditions: tuple[str, str, float], final: bool = False, group: str = "") -> None:
+        claims.append(Claim(kind, text, tuple(conditions), 1, final, group))
 
     found = pieces(row)
     for size in (1, 2, 3):
@@ -860,7 +866,8 @@ def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
             points = floor_to(row.pts, 10)
             one("stat line", f"a {points}-point five-by-five", ("pts", ">=", points), *five[1:])
     if row.fga >= 20 and row.fg_pct >= 0.6:
-        one("shooting", f"60%+ shooting on {int(row.fga)}+ shots", ("fga", ">=", row.fga), ("fg_pct", ">=", 0.6), final=True)
+        for shots in sorted({floor_to(row.fga, 5), int(row.fga)}):
+            one("shooting", f"60%+ shooting on {shots}+ shots", ("fga", ">=", shots), ("fg_pct", ">=", 0.6), final=True, group="shooting")
     if row.pts >= 35 and 0 < row.fga <= 16:
         points = floor_to(row.pts, 5)
         one("shooting", f"{points}+ points on {int(row.fga)} shots or fewer", ("pts", ">=", points), ("fga", "<=", row.fga), final=True)
@@ -883,9 +890,10 @@ def line_claims(row: Any, context: dict[str, Any]) -> list[Claim]:
         op, words = (">=", "or better") if row.plus_minus > 0 else ("<=", "or worse")
         one("plus-minus", f"a plus-minus of {int(row.plus_minus):+d} {words}", ("plus_minus", op, row.plus_minus), final=True)
     if context["missed"] >= 5 and row.pts >= 25:
-        games = next(step for step in (20, 9, 5) if context["missed"] >= step)
         points = floor_to(row.pts, 5)
-        one("return", f"{points}+ points in the first game back after missing {games}+ team games", ("missed", ">=", games), ("pts", ">=", points))
+        for games in (5, 9, 20):
+            if context["missed"] >= games:
+                one("return", f"{points}+ points in the first game back after missing {games}+ team games", ("missed", ">=", games), ("pts", ">=", points), group="return")
     if getattr(row, "leads_all", 0):
         one("game high", "led everyone in points, rebounds, assists, steals and blocks", ("leads_all", ">=", 1), final=True)
     for stat, noun, floor, step in LAST_FIVE:
@@ -917,6 +925,26 @@ def interest(earlier: int, parts: int, day: str, last: str | None) -> float:
     return value + (3.0 if earlier == 0 else min(years_since(day, last), 20) / 10)
 
 
+def widest(history: History, claims: list[Claim], cut: int) -> list[Claim]:
+    """Of several ways to say one thing, keep the widest that is as rare as the narrowest.
+
+    "After missing 5+ games" says more than "after missing 9+ games" when
+    nobody has done either.
+    """
+    kept: list[Claim] = []
+    groups: dict[str, list[Claim]] = {}
+    for claim in claims:
+        if claim.group:
+            groups.setdefault(claim.group, []).append(claim)
+        else:
+            kept.append(claim)
+    for options in groups.values():  # Listed widest first.
+        found = [history.matches(claim.conditions) for claim in options]
+        counts = [int(np.searchsorted(rows, cut)) for rows in found]
+        kept.append(options[counts.index(min(counts))])
+    return kept
+
+
 def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> list[Flag]:
     context = line_context(history, row, cut)
     kept: dict[frozenset, int] = {}
@@ -931,7 +959,7 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
             row_flag(history, row, kind, text, len(inside), since, last, older, stats, float(parts), gaps=gaps, untracked=untracked)
         )
 
-    for claim in line_claims(row, context):
+    for claim in widest(history, line_claims(row, context), cut):
         stats = set().union(*(stat_scope(name) for name, _op, _value in claim.conditions))
         since = history.since(stats)
         inside, older = history.earlier(history.matches(claim.conditions), since, cut)
@@ -978,15 +1006,11 @@ def scan_line(history: History, row: Any, cut: int, *, final: bool = True) -> li
             size = float(np.nansum([row.pts, 0.7 * row.reb, row.ast]))
             flags[-1].score += max(0.0, min(3.0, (size - 50) / 8))
     for name, length in context["streaks"].items():
-        if length < 3:
+        if not streak_mark(length):
             continue
         since = history.since({STREAKS[name][2]})
         inside, older = history.earlier(np.flatnonzero(history.streaks[name] == length), since, cut)
         if len(inside) > MAX_STREAKS:
-            continue
-        # Say it the night it becomes rare and every fifth game after, not nightly.
-        shorter, _ = history.earlier(np.flatnonzero(history.streaks[name] == length - 1), since, cut)
-        if length % 5 and len(shorter) - 1 <= MAX_STREAKS:
             continue
         flag("streak", f"{length} straight {name} in one season", inside, older, since, 1, {STREAKS[name][2]})
     return flags
@@ -1210,7 +1234,8 @@ class Memory:
         kept = []
         for item in flags:
             day, score = self.told.get((item.who, item.family), ("", 0.0))
-            recent = day and (date.fromisoformat(item.game_date) - date.fromisoformat(day)).days < (START_REPEAT_DAYS if item.family == "start" else REPEAT_DAYS)
+            wait = {"start": START_REPEAT_DAYS, "run": TOTALS_REPEAT_DAYS}.get(item.family, REPEAT_DAYS)
+            recent = day and (date.fromisoformat(item.game_date) - date.fromisoformat(day)).days < wait
             upgraded = item.score >= POST_SCORE > score  # A "maybe" never blocks a real one.
             if not recent or upgraded or item.score >= score + CLEARLY_BETTER:
                 kept.append(item)

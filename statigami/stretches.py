@@ -405,7 +405,7 @@ class Stretches:
                 continue
             misses = np.flatnonzero(~hit)
             length = len(hit) - (misses[-1] + 1 if len(misses) else 0)
-            if length < 3:
+            if not streak_mark(length):
                 continue
             since = max(self.history.first_season, *(SINCE[name] for name, _value in marks))
             end = np.searchsorted(rows, cut)
@@ -415,11 +415,10 @@ class Stretches:
             def who(size: int) -> np.ndarray:
                 return np.flatnonzero(inside & (lengths[:end] == size) & ~mine)
 
-            now, before = who(length), who(length - 1)
+            now = who(length)
             players = len(np.unique(self.history.players[rows[now]]))
-            earlier = len(np.unique(self.history.players[rows[before]]))
-            if players > MAX_PLAYERS or (earlier <= MAX_PLAYERS and (players > 0 or earlier == 0)):
-                continue  # Not rare, or it was already this rare a game ago.
+            if players > MAX_PLAYERS:
+                continue
             old = np.flatnonzero(~inside & (lengths[:end] == length) & ~mine) if not len(now) else now[:0]
             same = np.flatnonzero((lengths[:end] == length) & mine)  # Only an earlier run got this long.
             words = " / ".join(f"{value}+ {NOUN[name]}" for name, value in marks)
@@ -433,6 +432,11 @@ class Stretches:
             if best is None or score > best[0]:
                 best = (score, item)
         return [best[1]] if best else []
+
+
+def streak_mark(length: int) -> bool:
+    """Streaks are news at 5, 10, 15 and 20 games, then every 10. Nobody posts 19."""
+    return length in {5, 10, 15} or (length > 0 and length % 10 == 0)
 
 
 def worth_saying(names: tuple[str, ...], kind: str, size: int) -> bool:

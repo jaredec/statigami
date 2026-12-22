@@ -75,10 +75,14 @@ class StretchTests(unittest.TestCase):
         self.assertIsNone(find(found, "with a team"))
 
     def test_streak_of_several_marks(self) -> None:
-        others = [row for p in range(10, 16) for row in run_of(p, f"P{p}", 2010, 3, pts=36, reb=6, ast=6)]
-        mine = run_of(1, "Now", 2015, 3, pts=36, reb=6, ast=6)
-        found = flags(history(*others, *mine), game("2015-01-04", pts=36, reb=6, ast=6, team_abbreviation="T1"))
-        self.assertIsNotNone(find(found, "4 straight games with 35+ points /"))
+        others = [row for p in range(10, 16) for row in run_of(p, f"P{p}", 2010, 4, pts=36, reb=6, ast=6)]
+
+        def said(length: int) -> bool:
+            mine = run_of(1, "Now", 2015, length - 1, pts=36, reb=6, ast=6)
+            found = flags(history(*others, *mine), game(f"2015-01-{length:02d}", pts=36, reb=6, ast=6, team_abbreviation="T1"))
+            return find(found, f"{length} straight games with 35+ points /") is not None
+
+        self.assertEqual([said(n) for n in (4, 5, 6, 10, 19, 20)], [False, True, False, True, False, True])
 
     def test_teammates_matching_on_several_stats(self) -> None:
         past = history(
@@ -149,14 +153,14 @@ class StretchTests(unittest.TestCase):
         self.assertEqual(item.wording, "only player in NBA history to do it. He last did it on January 5, 2012")
 
     def test_his_own_earlier_streak_counts(self) -> None:
-        others = [row for p in range(20, 24) for row in run_of(p, f"P{p}", 2010, 7, pts=31, reb=6, ast=6)]
-        harden = run_of(2, "Harden", 2011, 8, pts=31, reb=6, ast=6)
-        before = run_of(1, "Now", 2012, 9, pts=31, reb=6, ast=6)
-        mine = run_of(1, "Now", 2015, 7, pts=31, reb=6, ast=6)
-        tonight = game("2015-01-08", pts=31, reb=6, ast=6, team_abbreviation="T1", player_name="Now")
-        item = find(flags(history(*others, *harden, *before, *mine), tonight), "8 straight games")
+        others = [row for p in range(20, 24) for row in run_of(p, f"P{p}", 2010, 9, pts=31, reb=6, ast=6)]
+        harden = run_of(2, "Harden", 2011, 10, pts=31, reb=6, ast=6)
+        before = run_of(1, "Now", 2012, 11, pts=31, reb=6, ast=6)
+        mine = run_of(1, "Now", 2015, 9, pts=31, reb=6, ast=6)
+        tonight = game("2015-01-10", pts=31, reb=6, ast=6, team_abbreviation="T1", player_name="Now")
+        item = find(flags(history(*others, *harden, *before, *mine), tonight), "10 straight games")
         self.assertEqual(
-            item.wording, "nobody else since Harden on January 8, 2011. He last did it himself on January 8, 2012"
+            item.wording, "nobody else since Harden on January 10, 2011. He last did it himself on January 10, 2012"
         )
 
     def test_blocks_over_a_stretch_say_on_record_only_when_needed(self) -> None:

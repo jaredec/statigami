@@ -75,11 +75,17 @@ class ScanTests(unittest.TestCase):
     def test_return_from_missed_games(self) -> None:
         team = [game(f"2015-01-{d:02d}", player_id=9, player_name="Teammate") for d in range(1, 13)]
         past = history(game("2015-01-01"), *team)
-        self.assertIsNotNone(find(flags(past, game("2015-01-13", pts=41)), "after missing 9+ team games"))
+        self.assertIsNotNone(find(flags(past, game("2015-01-13", pts=41)), "after missing 5+ team games"))  # He missed 11, but five says more.
         traded = game("2015-01-13", pts=41, team_abbreviation="NYK")
         self.assertIsNone(find(flags(past, traded), "after missing"))
+        # Someone already did it after a short absence, so the longer one is the story.
+        others = [game(f"2010-01-{d:02d}", season=2010, player_id=8, player_name="Mate", team_abbreviation="LAL") for d in range(1, 8)]
+        short = [game(day, season=2010, player_id=7, player_name="Short", team_abbreviation="LAL", pts=pts) for day, pts in (("2010-01-01", 10), ("2010-01-08", 45))]
+        found = flags(history(game("2015-01-01"), *team, *others, *short), game("2015-01-13", pts=41))
+        self.assertIsNotNone(find(found, "after missing 9+ team games"))
+        self.assertIsNone(find(found, "after missing 5+ team games"))
 
-    def test_streak_is_said_once_then_every_fifth_game(self) -> None:
+    def test_streaks_are_said_at_round_numbers(self) -> None:
         def past(length: int) -> History:
             other = [
                 game(f"2014-{m:02d}-{d:02d}", season=2014, player_id=100 + m, pts=36 if d <= 3 else 10)
@@ -94,7 +100,7 @@ class ScanTests(unittest.TestCase):
         def said(length: int) -> bool:
             return find(flags(past(length), game("2015-01-20", pts=36)), f"{length} straight 35-point") is not None
 
-        self.assertEqual([said(n) for n in (3, 4, 5, 6, 10)], [False, True, True, False, True])
+        self.assertEqual([said(n) for n in (3, 4, 5, 6, 10, 15, 19)], [False, False, True, False, True, True, False])
 
     def test_streaks_do_not_cross_seasons(self) -> None:
         past = history(*(game(f"2014-04-{d:02d}", season=2014, pts=45) for d in range(1, 9)))
@@ -161,7 +167,7 @@ class ScanTests(unittest.TestCase):
         top = rank(flags(past, game("2015-01-10", pts=56, reb=16, ast=15, ftm=22, fta=23)), 5)[0]
         self.assertEqual(top.claim, "55+ points, 15+ rebounds and 15+ assists")
         self.assertTrue(top.pick)
-        self.assertIn("run", top.also_families)
+        self.assertIn("streak", top.also_families)
 
     def test_label_says_check_when_it_needs_checking(self) -> None:
         def label(**changes: object) -> str:
@@ -268,6 +274,16 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(memory.fresh([item("2015-01-08", 0.0)])), 1)
         memory.remember([item("2015-01-09", 0.2)])
         self.assertEqual(len(memory.fresh([item("2015-01-10", 1.1)])), 1)
+
+    def test_running_totals_wait_longer_than_streaks(self) -> None:
+        def item(kind: str, day: str) -> Flag:
+            return Flag(day, "A", "T", "T vs. U", "", kind, "x", 0, "since", None, None, 1.5)
+
+        memory = Memory()
+        memory.remember([item("last few games", "2015-01-01")])
+        self.assertEqual(memory.fresh([item("last few games", "2015-01-15")]), [])
+        self.assertEqual(len(memory.fresh([item("last few games", "2015-01-22")])), 1)
+        self.assertEqual(len(memory.fresh([item("streak", "2015-01-02")])), 1)
 
     def test_first_since_last_month_is_dropped(self) -> None:
         past = history(*(game(f"2014-12-{d:02d}", player_id=d, player_name=f"P{d}", blk=12, reb=1) for d in range(2, 12)))
