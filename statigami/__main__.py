@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="statigami",
         description=(
             "Check an NBA player line against a local SQLite or DuckDB history. "
-            "Prints FLAG or SKIP. Does not poll live games or post."
+            "The watch command follows tonight's games. Nothing is ever posted."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -103,6 +103,16 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
     scan.set_defaults(func=_cmd_scan)
 
+    live = sub.add_parser("watch", help="Watch tonight's games and scan each one right after it ends")
+    _add_db(live)
+    live.add_argument("--every", type=int, default=30, help="Seconds between looks (default: 30, least: 15)")
+    live.add_argument("--next", action="store_true", help="Stop as soon as something is worth posting")
+    live.add_argument("--once", action="store_true", help="Look one time and stop")
+    live.add_argument("--finals-only", action="store_true", help="No heads up during the fourth quarter")
+    live.add_argument("--date", help="Replay a past night, YYYY-MM-DD")
+    live.add_argument("--top", type=int, default=5, help="Most flags to show per game (default: 5)")
+    live.set_defaults(func=_cmd_watch)
+
     args = parser.parse_args(argv)
     try:
         return args.func(args)
@@ -169,6 +179,19 @@ def _cmd_check(args: argparse.Namespace) -> int:
     else:
         print(format_text(result))
     return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    from statigami.watch import watch
+
+    try:
+        return watch(
+            args.db, day=args.date, every=max(args.every, 15), top=args.top, early=not args.finals_only,
+            once=args.once, stop_at_next=args.next,
+        )
+    except KeyboardInterrupt:
+        print("Stopped. Start it again and it will pick up where it left off.")
+        return 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
