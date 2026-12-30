@@ -9,6 +9,8 @@ month, a career through a round number of games, Christmas Day. It rounds the
 numbers down, keeps to a few stats, and asks who else has done it. One famous
 name beats "nobody ever".
 
+It also counts big games, all-time lists and ages, in counts.py.
+
 The output is a menu for an editor to choose from. Counts come from the history.
 """
 
@@ -36,11 +38,12 @@ SEASON_MARKS = (10, 15, 20, 25, 30, 40, 50, 60, 70)
 # How much each stat counts toward being a name people know.
 WEIGHT = np.array([1.0, 1.0, 1.5, 2.0, 2.0, 0.5])
 MOST_NAMES = 4      # "Only four others" is still a story. Ten is a list.
+DROUGHT = 15        # Many have done it, but nobody in this many years. Then it is "first since".
 WATCHED = 30        # Players looked at each night, by how good their season is.
-MENU = 8
+MENU = 10
 COMMON, RARE = 0.80, 0.99  # A stat has to beat this share of all stretches to be used, or to stand alone.
 WORTH = 0.50        # Below this an idea is filler, so a quiet night can be empty.
-PER_PLAYER = 2
+PER_PLAYER = 3
 QUIET_DAYS = 14     # The same angle on the same player waits this long.
 RUN_QUIET_DAYS = 5  # "Over his last few games", whatever the stats.
 
@@ -95,11 +98,16 @@ class Desk:
         self.season_first = np.maximum.accumulate(np.where(new_season, index, 0))
         self.career_game = index - self.career_first + 1
         self.season_game = index - self.season_first + 1
+        # The date as a plain number, so 2015.5 is the middle of 2015.
+        self.when = np.array([int(day[:4]) + (int(day[5:7]) - 1) / 12 + int(day[8:10]) / 372 for day in self.date])
+        self.spot_of = np.full(len(history.games), -1)
+        self.spot_of[order] = index
         self.month = np.array([day[:7] for day in self.date])
         new_month = new_season | np.r_[True, self.month[1:] != self.month[:-1]]
         self.month_first = np.maximum.accumulate(np.where(new_month, index, 0))
         self.where = {int(row): i for i, row in enumerate(order)}
         self.fame = self._fame()
+        self.births: dict[int, date] = {}
         self._cutoffs: dict[str, np.ndarray] = {}
         self._spans: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.shots = np.vstack([np.zeros(4), np.cumsum(np.nan_to_num(np.column_stack(
@@ -190,10 +198,27 @@ MEMBERS = [tuple(i for i in range(len(NAMES)) if code >> i & 1) for code in rang
 COVERS = np.array([[a & b == b for b in range(SETS)] for a in range(SETS)])
 
 
+def standing_of(desk: Desk, people: np.ndarray, years: float, last: int | None) -> float | None:
+    """How good the company is, 0 to 1. None when too many have done it too lately.
+
+    ``people`` are the other players who did it, ``last`` is the latest of them
+    and ``years`` is how long ago that was.
+    """
+    if len(people) > MOST_NAMES:
+        if years < DROUGHT or last is None:
+            return None
+        return float((0.55 + 0.35 * min(1.0, (years - DROUGHT) / 25)) * (0.4 + 0.6 * desk.fame_of[last]))
+    if not len(people):
+        # "Nobody ever" only means that much when the history goes all the way back.
+        return 0.5 if desk.h.first_season > 1947 else 0.75
+    known = desk.fame_of[people]
+    return float(COMPANY[len(people)] * (0.25 + 0.6 * known.max() + 0.15 * known.min()))
+
+
 def best_claims(
     desk: Desk, player: int, mine: np.ndarray, others: np.ndarray, rows: np.ndarray, kind: str, star: float,
-    exact: bool, most: int = 4, ranked: np.ndarray | None = None,
-) -> list[tuple[float, dict[int, int], list[int], list[int]]]:
+    exact: bool, now: float, most: int = 4, ranked: np.ndarray | None = None,
+) -> list[tuple[float, dict[int, int], list[int], list[int], bool]]:
     """The clearest way to say it, with the rows of everybody else who did it.
 
     Every mix of stats is counted at once: for each player, which mixes did he
@@ -205,9 +230,8 @@ def best_claims(
     who = desk.number[rows]
     own = desk.number_of[player]
     season = int(desk.season[rows].max())
-    best: tuple[float, dict[int, int], np.ndarray] | None = None
-    # "Nobody ever" only means that much when the history goes all the way back.
-    alone = 0.55 if desk.h.first_season > 1947 else 0.8
+    best: tuple[float, dict[int, int], np.ndarray, bool] | None = None
+    other = who != own
     for level in range(4 if exact else 3):
         marks = [int(mine[i]) if level == 3 else nice(mine[i], level) for i in range(len(NAMES))]
         met = np.zeros(len(rows), dtype=np.int64)
@@ -221,28 +245,36 @@ def best_claims(
         himself = seen_before(who, own, met, desk.season[rows], season) @ COVERS.astype(np.float32) > 0
         did[own] = False
         counts = did.sum(axis=0)
+        # The latest game in which anybody else reached each mix.
+        newest = np.full(SETS, -1, dtype=np.int64)
+        np.maximum.at(newest, met[other], desk.stamp[rows[other]])
+        newest = np.where(COVERS, newest[:, None], -1).max(axis=0)
         for code in range(1, SETS):
             chosen = MEMBERS[code]
-            if counts[code] > MOST_NAMES or len(chosen) > most or not good.issuperset(chosen):
+            if len(chosen) > most or not good.issuperset(chosen):
                 continue
             if len(chosen) == 1 and chosen[0] > 2:
                 continue
             if any(marks[i] < 1 or share[i] < COMMON for i in chosen) or (len(chosen) == 1 and share[chosen[0]] < RARE):
                 continue
-            known = desk.fame_of[did[:, code]]
-            names, weak = (known.max(), known.min()) if len(known) else (alone, alone)
+            last = int(desk.spot_of[newest[code]]) if newest[code] >= 0 else None
+            people = np.flatnonzero(did[:, code]) if counts[code] <= MOST_NAMES else np.zeros(MOST_NAMES + 1, int)
+            company = standing_of(desk, people, 0 if last is None else now - desk.when[last], None if last is None else int(desk.number[last]))
+            if company is None:
+                continue
             # A stat he is ordinary at is padding. He has to stand out at each one.
             stand = np.clip((min(share[i] for i in chosen) - COMMON) / 0.17, 0, 1)
             score = (
-                (0.35 + 0.65 * star) * COMPANY[int(counts[code])] * (0.25 + 0.6 * names + 0.15 * weak)
+                (0.35 + 0.65 * star) * company
                 * SIMPLE[len(chosen)] * (1.0, 0.97, 0.9, 0.86)[level] * KIND.get(kind, 0.85) * (0.45 + 0.55 * stand)
                 * (0.8 if himself[code] else 1.0)  # He has done it in another season, so it is less of a surprise.
             )
             if best is None or score > best[0]:
-                best = (float(score), {i: marks[i] for i in chosen}, np.flatnonzero(did[:, code]))
+                since = counts[code] > MOST_NAMES
+                best = (float(score), {i: marks[i] for i in chosen}, desk.number[[last]] if since else people, since)
     if best is None:
         return []
-    score, wanted, people = best
+    score, wanted, people, since = best
     reached = np.ones(len(rows), bool)
     for i, value in wanted.items():
         reached &= others[:, i] >= value
@@ -252,7 +284,7 @@ def best_claims(
     rows, who = rows[fits], who[fits]
     # The latest time each of them did it.
     latest = [int(rows[who == person][np.argmax(desk.stamp[rows[who == person]])]) for person in people]
-    return [(score, wanted, latest, [int(year) for year in before])]
+    return [(score, wanted, latest, [int(year) for year in before], since)]
 
 
 def seen_before(who: np.ndarray, own: int, met: np.ndarray, seasons: np.ndarray, season: int) -> np.ndarray:
@@ -285,7 +317,9 @@ def player_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Id
             others = desk.sums(firsts, ends)
         if not len(ends):
             return
-        for score, wanted, company, before in best_claims(desk, player, mine, others, ends, kind, star, exact, most, ranked):
+        for score, wanted, company, before, since_only in best_claims(
+            desk, player, mine, others, ends, kind, star, exact, float(desk.when[spot]), most, ranked,
+        ):
             stats = {NAMES[i] for i in wanted}
             since = history.since(stats)
             names = sorted(company, key=lambda i: desk.date[i], reverse=True)
@@ -295,6 +329,7 @@ def player_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Id
             claim = f"{total_words(wanted, '' if as_is else '+')} {phrase(kind)}"
             idea = finish(
                 history, row, kind, claim, people, score, stats, total_words({i: int(mine[i]) for i in wanted}, ""),
+                since_only,
             )
             if before:
                 times = {1: "once", 2: "twice"}.get(len(before), f"{len(before)} times")
@@ -412,11 +447,14 @@ def join_words(parts: list[str]) -> str:
 
 def finish(
     history: History, row: Any, kind: str, claim: str, people: list[str], score: float, stats: set[str], actual: str,
+    since_only: bool = False,
 ) -> Idea:
     """Fill in who else did it and what still needs a check."""
     limited = history.first_season > 1947
     if not people:
         wording = f"first since at least {season_label(history.first_season)}" if limited else "nobody else on file"
+    elif since_only:
+        wording = f"first since {people[0]}"
     elif len(people) == 1:
         wording = f"the only other player: {people[0]}"
     else:
@@ -565,7 +603,20 @@ def team_ideas(desk: Desk, history: History, day: str) -> list[Idea]:
     return out
 
 
+# These can come up again with a different stat.
+BY_STAT = {"tonight", "big games", "all-time list", "start of season", "fastest", "age"}
+
+
+def days_apart(day: str, before: str) -> int:
+    return (date.fromisoformat(day) - date.fromisoformat(before)).days
+
+
+def names_only(company: list[str]) -> frozenset[str]:
+    return frozenset(name.split(" (")[0] for name in company)
+
+
 def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list[Idea]:
+    from statigami.counts import age_pair_ideas, count_ideas
     tonight = history.games[(history.dates == day) & history.regular]
     if tonight.empty:
         return []
@@ -574,9 +625,10 @@ def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list
     for row in tonight.itertuples():
         if int(row.player_id) in stars:
             star = stars[int(row.player_id)]
-            for look in (player_ideas, month_ideas, christmas_ideas, leader_ideas):
+            for look in (player_ideas, month_ideas, christmas_ideas, leader_ideas, count_ideas):
                 found += look(desk, history, row, star)
     found += game_ideas(desk, history, tonight, stars) + team_ideas(desk, history, day)
+    found += age_pair_ideas(desk, history, tonight)
     found.sort(key=lambda idea: -idea.score)
     shown: list[Idea] = []
     for idea in found:
@@ -584,18 +636,23 @@ def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list
             break
         rolling = idea.kind.startswith("last ")
         angle = "run" if rolling else idea.kind
-        key = (idea.who, angle, idea.stats if angle == "tonight" else ())
+        key = (idea.who, angle, idea.stats if angle in BY_STAT else ())
         before, wait = told.get(key), RUN_QUIET_DAYS if rolling else QUIET_DAYS
-        if before and (date.fromisoformat(day) - date.fromisoformat(before)).days < wait:
+        if before and days_apart(day, before) < wait:
+            continue
+        # The same comparison again a few days later is the same post.
+        twin = (idea.who, "company", names_only(idea.company))
+        if rolling and idea.company and twin in told and days_apart(day, told[twin]) < QUIET_DAYS:
             continue
         mine = [other for other in shown if other.who == idea.who]
         same = any(
-            (other.company and other.company == idea.company) or (rolling and other.kind.startswith("last "))
+            (other.company and other.company == idea.company) or other.kind == idea.kind
+            or (rolling and other.kind.startswith("last "))
             for other in mine
         )
         if len(mine) >= PER_PLAYER or same:
             continue
-        told[key] = day
+        told[key] = told[twin] = day
         shown.append(idea)
     return shown
 
@@ -605,7 +662,7 @@ def format_ideas(nights: dict[str, list[Idea]]) -> str:
     for day, ideas in nights.items():
         out.append(f"{day}: {'nothing strong enough' if not ideas else f'{len(ideas)} to choose from, best first'}")
         for place, idea in enumerate(ideas, 1):
-            out.append(f"  {place}. {idea.who} ({idea.team}), {idea.claim}")
+            out.append(f"  {place}. {idea.who}{f' ({idea.team})' if idea.team else ''}, {idea.claim}")
             out.append(f"      {idea.wording}")
             if idea.actual:
                 out.append(f"      exact: {idea.actual}")
@@ -621,6 +678,7 @@ def format_ideas(nights: dict[str, list[Idea]]) -> str:
 
 
 def run(db: Path, *, start: str | None, end: str | None, as_json: bool = False, fetch: Any = None) -> str:
+    from statigami.counts import read_births
     from statigami.watch import Roster, add_missing, fetch_json, tonight
 
     end = end or tonight()
@@ -632,6 +690,9 @@ def run(db: Path, *, start: str | None, end: str | None, as_json: bool = False, 
     frame = add_missing(frame, after, fetch or fetch_json, Roster(frame), notes.append)
     history = History(frame)
     desk = Desk(history)
+    desk.births = read_births(db)
+    if not desk.births:
+        notes.append("No birthdates found, so there are no age stats. Add a table called players with player_id and birthdate.")
     told: dict[tuple, str] = {}
     nights: dict[str, list[Idea]] = {}
     warm = str(date.fromisoformat(start) - timedelta(days=QUIET_DAYS))
@@ -641,4 +702,5 @@ def run(db: Path, *, start: str | None, end: str | None, as_json: bool = False, 
             nights[day] = ideas
     if as_json:
         return json.dumps({day: [asdict(idea) for idea in ideas] for day, ideas in nights.items()}, indent=2, ensure_ascii=False)
+    notes.append("Every count is regular season only.")
     return "\n".join([*notes, format_ideas(nights) or f"No games from {start} to {end}."])

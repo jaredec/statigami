@@ -92,7 +92,8 @@ class IdeaTests(unittest.TestCase):
         first = menu(history, desk, now[-1]["game_date"], told)
         self.assertTrue(first)
         again = menu(history, desk, now[-1]["game_date"], told)
-        self.assertFalse({(idea.who, idea.kind) for idea in first} & {(idea.who, idea.kind) for idea in again})
+        said = [{(idea.who, idea.kind, idea.stats) for idea in night} for night in (first, again)]
+        self.assertFalse(said[0] & said[1])
 
     def test_numbers_people_would_say(self) -> None:
         self.assertEqual([nice(917, 0), nice(367, 0), nice(28, 2), nice(2313, 1)], [900, 300, 25, 2250])
