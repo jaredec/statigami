@@ -113,6 +113,13 @@ def main(argv: list[str] | None = None) -> int:
     live.add_argument("--top", type=int, default=5, help="Most flags to show per game (default: 5)")
     live.set_defaults(func=_cmd_watch)
 
+    ideas = sub.add_parser("ideas", help="A short menu of stories for each night, for an editor to choose from")
+    _add_db(ideas)
+    ideas.add_argument("--from", dest="start", help="First date, YYYY-MM-DD (default: the last date)")
+    ideas.add_argument("--to", dest="end", help="Last date, YYYY-MM-DD (default: tonight)")
+    ideas.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
+    ideas.set_defaults(func=_cmd_ideas)
+
     args = parser.parse_args(argv)
     try:
         return args.func(args)
@@ -192,6 +199,13 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("Stopped. Start it again and it will pick up where it left off.")
         return 0
+
+
+def _cmd_ideas(args: argparse.Namespace) -> int:
+    from statigami.ideas import run
+
+    print(run(args.db, start=args.start, end=args.end, as_json=args.as_json))
+    return 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
