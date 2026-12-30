@@ -39,7 +39,11 @@ BIG: tuple[tuple[str, Callable[[Lines], np.ndarray], frozenset[str]], ...] = (
     ("20-point game", lambda v: v["pts"] >= 20, frozenset({"pts"})),
 )
 START_MARKS = (5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 100)
-STREAKS = {"30-point game": 5, "20-point game": 15, "double-double": 15, "triple-double": 4}
+# How long a streak has to be, and the numbers past that worth stopping on. Nobody posts 22.
+STREAKS = {
+    "40-point game": (3, 1), "30-point game": (5, 5), "triple-double": (5, 5), "20-point game": (20, 10), "double-double": (20, 10),
+}
+PASS_YEARS = 10  # Going past somebody matters when nobody else has been there in this long.
 LISTS = {
     "50-point game", "40-point game", "30-point game", "triple-double", "30-point triple-double",
     "20-point, 20-rebound game", "game with 10+ threes",
@@ -49,6 +53,7 @@ FASTEST = {"pts": (5000, 10000, 15000, 20000, 25000, 30000), "ast": (5000, 10000
 LIST_FLOOR = {"pts": 10000, "reb": 5000, "ast": 4000, "stl": 1000, "blk": 1000, "fg3m": 1000}
 YOUNG, OLD = 23, 36
 MOST_OLDER = 2
+MOST_UNKNOWN = 0.15  # With more birthdates missing than this, nobody can say youngest or oldest.
 
 
 def spell(number: int) -> str:
@@ -77,7 +82,16 @@ class Tally:
         self.last_game = np.r_[desk.career_first[1:] != desk.career_first[:-1], True]
         self.whole = desk.season[desk.career_first] > (0 if history.first_season <= 1947 else history.first_season)
         self._through: dict[tuple[str, int], np.ndarray] = {}
+        self._streaks: dict[int, np.ndarray] = {}
         self._latest: tuple[str, np.ndarray] | None = None
+
+    def streak(self, desk: Desk, k: int) -> np.ndarray:
+        """How many in a row within the season, at every game."""
+        if k not in self._streaks:
+            index = np.arange(len(self.did))
+            miss = np.maximum.accumulate(np.where(self.did[:, k], -1, index))
+            self._streaks[k] = np.where(self.did[:, k], index - np.maximum(miss, desk.season_first - 1), 0)
+        return self._streaks[k]
 
     def by_now(self, desk: Desk, scope: str, games: int, day: str) -> np.ndarray:
         """The same, as things stood on this night. Matters when an old night is replayed."""
@@ -161,6 +175,8 @@ def count_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Ide
             games = next((mark for mark in START_MARKS if mark >= number), None)
             if games is None or mine < least or (scope == "career" and not book.whole[spot]):
                 continue
+            if games >= 40 and number < 0.85 * games:
+                continue  # Too early to call it his first 100 games.
             rows = book.by_now(desk, scope, games, day)
             share = float((counts[rows, k] >= mine).mean())
             if share > 0.03 and len(rows) > 500:
@@ -169,16 +185,6 @@ def count_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Ide
             if worth is not None:
                 words = f"{spell(mine)} {plural(name, mine)} in his first {games} {'career games' if scope == 'career' else 'games of a season'}"
                 add("big games", words, worth * 0.95, people, stats, since, f"{scope} {name}")
-        # Every game since the season opened.
-        number = int(desk.season_game[spot])
-        if number >= STREAKS.get(name, 999) and number % 5 == 0 and int(book.season[spot, k]) == number:
-            rows = book.through(desk, "season", number)
-            rows = rows[(book.season[rows, k] == number)]
-            worth, people, since = company(desk, history, rows, own, now, season_of)
-            if worth is not None:
-                add("start of season", f"a {name.removesuffix(' game')} in each of his first {number} games of a season"
-                    if name == "double-double" or name == "triple-double" else
-                    f"{name.split('-')[0]}+ points in each of his first {number} games of a season", worth, people, stats, since, name)
         # Where the count stands all time, when tonight tied or passed somebody.
         if name in LISTS:
             rows = book.standing(desk, day)
@@ -200,8 +206,66 @@ def count_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Ide
                         else f"passed {join_words(names)} for {spotted} ever"
                     )
                     break
+    out += streak_ideas(desk, history, row, spot, appeal, book)
     out += total_ideas(desk, history, row, spot, appeal, book)
     out += age_ideas(desk, history, row, spot, appeal, book)
+    out += birthday_ideas(desk, history, row, spot, appeal, book)
+    return out
+
+
+def streak_ideas(desk: Desk, history: History, row: Any, spot: int, appeal: float, book: Tally) -> list[Idea]:
+    """A streak, on the night it means something.
+
+    That is a round number, or the night he goes past the last person anybody
+    was comparing him to. Any other night it can ride.
+    """
+    out: list[Idea] = []
+    own, now = int(row.player_id), float(desk.when[spot])
+    number_now = int(desk.season_game[spot])
+
+    def season_of(i: int) -> str:
+        return season_label(int(desk.season[i]))
+
+    for k, (name, _test, stats) in enumerate(BIG):
+        if name not in STREAKS or not book.did[spot, k]:
+            continue
+        length = book.streak(desk, k)
+        mine = int(length[spot])
+        least, step = STREAKS[name]
+        opening = mine == number_now
+        if mine < (max(5, least // 2) if opening else least):
+            continue
+        reached = length == mine
+        before = length == mine - 1
+        if opening:  # To start a season is its own list.
+            first = desk.season_game == mine
+            reached, before = reached & first, before & (desk.season_game == mine - 1)
+        past = (desk.when <= now) & (desk.player != own)
+        reached, before = np.flatnonzero(reached & past), np.flatnonzero(before & past)
+        # Who he was level with last night, if that man never got this far.
+        level = before[~np.isin(desk.season_first[before], desk.season_first[reached])]
+        passed = None
+        if len(level):
+            latest = int(level[np.argmax(desk.stamp[level])])
+            newer = len(reached) and desk.when[reached].max() >= desk.when[latest]
+            stale = not len(reached) or now - desk.when[reached].max() >= PASS_YEARS
+            if not newer and stale and desk.fame_of[desk.number[latest]] >= 0.5:
+                passed = latest
+        if not (mine >= least and mine % step == 0) and passed is None:
+            continue
+        worth, people, since = company(desk, history, reached, own, now, season_of)
+        if worth is None:
+            continue
+        what = f"{name.split('-')[0]}+ points" if name.endswith("point game") else f"a {name}"
+        claim = f"{what} in each of his first {mine} games of a season" if opening else f"{mine} straight games with {what}"
+        idea = finish(history, row, "streak", claim, people, appeal * max(worth, 0.7 if passed is not None else 0), set(stats), "", since)
+        if people and not since:
+            newest = people[0]
+            idea.wording = f"the longest since {newest}" if len(people) <= 4 else idea.wording
+        if passed is not None:
+            idea.wording = f"passed {history.names[desk.order[passed]]} ({mine - 1} in {season_of(passed)}), {idea.wording}"
+        idea.stats = (name, str(mine))
+        out.append(idea)
     return out
 
 
@@ -340,6 +404,8 @@ def age_ideas(desk: Desk, history: History, row: Any, spot: int, appeal: float, 
             continue  # He was younger the first time.
         beyond = others[age[others] < mine] if young else others[age[others] > mine]
         people = np.unique(desk.number[beyond])
+        if len(others) and np.isnan(age[others]).mean() > MOST_UNKNOWN:
+            continue
         if len(people) > MOST_OLDER:
             continue
         edge = {}
@@ -359,6 +425,38 @@ def age_ideas(desk: Desk, history: History, row: Any, spot: int, appeal: float, 
         note = unknown_note(desk, history, others[np.isnan(age[others])])
         idea.check = "; ".join(filter(None, (idea.check, note))) or None
         idea.stats = (name,)
+        out.append(idea)
+    out.sort(key=lambda idea: -idea.score)
+    return out[:1]
+
+
+def birthday_ideas(desk: Desk, history: History, row: Any, spot: int, appeal: float, book: Tally) -> list[Idea]:
+    """A big game on his birthday."""
+    born = desk.births.get(int(row.player_id))
+    if born is None or (born.month, born.day) != (int(row.game_date[5:7]), int(row.game_date[8:10])):
+        return []
+    if not hasattr(desk, "_birthday"):
+        marks = {code: day.strftime("%m-%d") for code, day in desk.births.items()}
+        cake = np.array([marks.get(int(code), "-") for code in desk.player])
+        desk._birthday = np.array([day[5:] for day in desk.date]) == cake  # type: ignore[attr-defined]
+    cakes = desk._birthday  # type: ignore[attr-defined]
+    out: list[Idea] = []
+    for k, (name, _test, stats) in enumerate(BIG):
+        if not book.did[spot, k] or name in {"double-double", "20-point game"}:
+            continue
+        rows = np.flatnonzero(cakes & book.did[:, k])
+        worth, people, since = company(
+            desk, history, rows, int(row.player_id), float(desk.when[spot]), lambda i: str(desk.date[i])[:4],
+        )
+        if worth is None:
+            continue
+        turned = years_old(born, row.game_date)
+        idea = finish(
+            history, row, "birthday", f"a {name} on his birthday", people, appeal * max(worth, 0.6), set(stats),
+            f"turned {turned}", since,
+        )
+        idea.stats = (name,)
+        idea.check = "; ".join(filter(None, (idea.check, "only counts players whose birthdate is on file")))
         out.append(idea)
     out.sort(key=lambda idea: -idea.score)
     return out[:1]
@@ -387,7 +485,11 @@ def age_pair_ideas(desk: Desk, history: History, tonight: Any) -> list[Idea]:
             if apart < 15:
                 continue
             hits = np.flatnonzero(book.did[:, k] & (desk.date < day))
+            if len(hits) and np.isnan(born[hits]).mean() > MOST_UNKNOWN:
+                continue
             labels = games[hits] if together == "game" else desk.date[hits]
+            if not len(hits):
+                continue
             _codes, place = np.unique(labels.astype(str), return_inverse=True)
             low, high = np.full(place.max() + 1, np.inf), np.full(place.max() + 1, -np.inf)
             known = ~np.isnan(born[hits])

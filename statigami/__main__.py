@@ -110,7 +110,6 @@ def main(argv: list[str] | None = None) -> int:
     live.add_argument("--once", action="store_true", help="Look one time and stop")
     live.add_argument("--finals-only", action="store_true", help="No heads up during the fourth quarter")
     live.add_argument("--date", help="Replay a past night, YYYY-MM-DD")
-    live.add_argument("--top", type=int, default=5, help="Most flags to show per game (default: 5)")
     live.set_defaults(func=_cmd_watch)
 
     ideas = sub.add_parser("ideas", help="A short menu of stories for each night, for an editor to choose from")
@@ -193,7 +192,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
     try:
         return watch(
-            args.db, day=args.date, every=max(args.every, 15), top=args.top, early=not args.finals_only,
+            args.db, day=args.date, every=max(args.every, 15), early=not args.finals_only,
             once=args.once, stop_at_next=args.next,
         )
     except KeyboardInterrupt:

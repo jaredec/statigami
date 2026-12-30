@@ -369,7 +369,7 @@ def tidy(frame: pd.DataFrame) -> pd.DataFrame:
 class History:
     """Every past game in memory, with its context worked out once."""
 
-    def __init__(self, frame: pd.DataFrame) -> None:
+    def __init__(self, frame: pd.DataFrame, *, stretches: bool = True) -> None:
         games = tidy(frame).drop_duplicates(["player_id", "game_id"])
         games = games.sort_values(["game_date", "game_id", "player_id"], kind="stable").reset_index(drop=True)
         self.games = games
@@ -402,7 +402,8 @@ class History:
         self.teams["franchise"] = [
             self.team_name(code, season) for code, season in zip(self.teams["team_abbreviation"], self.teams["season"])
         ]
-        self.stretches = Stretches(self)
+        # The slowest part to build, and only the scan command uses it.
+        self.stretches = Stretches(self) if stretches else None
 
     # Context for every past game, all at once.
     def _team_dates(self) -> None:
@@ -745,6 +746,8 @@ def tail(frame: pd.DataFrame) -> Any:
 
 
 def scan_stretches(history: History, row: Any, won: float, cut: int) -> list[Flag]:
+    if history.stretches is None:
+        return []
     known = history.rows_of.get(row.player_id, np.empty(0, dtype=int))
     before = known[: np.searchsorted(known, cut)]
     flags = []

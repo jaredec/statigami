@@ -45,7 +45,9 @@ COMMON, RARE = 0.80, 0.99  # A stat has to beat this share of all stretches to b
 WORTH = 0.50        # Below this an idea is filler, so a quiet night can be empty.
 PER_PLAYER = 3
 QUIET_DAYS = 14     # The same angle on the same player waits this long.
-RUN_QUIET_DAYS = 5  # "Over his last few games", whatever the stats.
+RUN_QUIET_DAYS = 21  # "Over his last few games", whatever the stats.
+COUNT_QUIET_DAYS = 30  # A count goes up every week. Let it ride.
+RUN_WORTH = 0.60    # Those need to be better than the rest, since there is one to be found every week.
 
 
 @dataclass
@@ -109,6 +111,8 @@ class Desk:
         self.fame = self._fame()
         self.births: dict[int, date] = {}
         self._cutoffs: dict[str, np.ndarray] = {}
+        self._nights: dict[tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.none = np.zeros(0, dtype=np.int64)
         self._spans: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.shots = np.vstack([np.zeros(4), np.cumsum(np.nan_to_num(np.column_stack(
             [history.values[name][order].astype("float64") for name in ("fgm", "fga", "ftm", "fta")]
@@ -139,9 +143,12 @@ class Desk:
             keep = ((totals >= many) & (totals > 0)).sum(axis=1) >= 2
             keep |= (totals >= few).any(axis=1)
             self._spans[size] = ends[keep], totals[keep], ranked
-        ends, totals, ranked = self._spans[size]
-        early = self.date[ends] <= day
-        return ends[early], totals[early], ranked
+        if (day, size) not in self._nights:
+            ends, totals, ranked = self._spans[size]
+            early = self.date[ends] <= day
+            self._nights = {key: kept for key, kept in self._nights.items() if key[0] == day}
+            self._nights[day, size] = ends[early], totals[early], ranked
+        return self._nights[day, size]
 
     def by_date(self, limit: str) -> np.ndarray:
         """Everybody's last game before this date, in each season."""
@@ -227,9 +234,26 @@ def best_claims(
     good = {i for i in range(len(NAMES)) if mine[i] >= 1}
     if not good or not len(rows):
         return []
+    season = int(desk.season[rows].max())
+    if ranked is not None:
+        # Most nights nobody is close to anything. Find that out before the long search.
+        finest = [int(mine[i]) if exact else nice(mine[i], 2) for i in range(len(NAMES))]
+        share = [np.searchsorted(ranked[:, i], finest[i]) / len(ranked) for i in range(len(NAMES))]
+        usable = [i for i in good if share[i] >= COMMON]
+        alone = [i for i in usable if i <= 2 and share[i] >= RARE]
+        if len(usable) < 2 and not alone:
+            return []
+        close = np.zeros(len(rows), dtype=np.int8)
+        for i in usable:
+            close += others[:, i] >= nice(mine[i], 0)
+        near = close >= 2
+        for i in alone:
+            near |= others[:, i] >= max(nice(mine[i], 0), ranked[int(RARE * (len(ranked) - 1)), i])
+        rows, others, good = rows[near], others[near], set(usable)
+        if not len(rows):
+            rows, others = desk.none, np.zeros((0, len(NAMES)))
     who = desk.number[rows]
     own = desk.number_of[player]
-    season = int(desk.season[rows].max())
     best: tuple[float, dict[int, int], np.ndarray, bool] | None = None
     other = who != own
     for level in range(4 if exact else 3):
@@ -298,6 +322,14 @@ def total_words(wanted: dict[int, int], plus: str = "+") -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + f" and {parts[-1]}"
 
 
+def big_night(row: Any) -> bool:
+    """A stretch is only worth bringing up on a night he added something to it."""
+    return bool(
+        row.pts >= 35 or row.triple == 1 or row.ast >= 15 or row.reb >= 20 or row.blk >= 6 or row.stl >= 6
+        or (row.pts >= 28 and (row.reb >= 12 or row.ast >= 10))
+    )
+
+
 def player_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Idea]:
     """Every stretch worth asking about for one player who played tonight."""
     spot = desk.where.get(int(row.Index))
@@ -347,10 +379,11 @@ def player_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Id
 
     in_season = lambda i: season_label(int(desk.season[i]))
     on_day = lambda i: long_date(desk.date[i])
-    for size in SPANS:
+    for size in SPANS if big_night(row) else ():
         if desk.season_game[spot] >= size:
             ends, totals, ranked = desk.span(day, size)
-            ask(f"last {size} games", ends, None, spot - size + 1, on_day, True, 3, totals, ranked)
+            # Two games can be said exactly. Longer ones get round numbers, or anything can be made to fit.
+            ask(f"last {size} games", ends, None, spot - size + 1, on_day, size == 2, 3, totals, ranked)
     number = int(desk.season_game[spot])
     if number in SEASON_MARKS:
         ends = index[past & (desk.season_game == number)]
@@ -541,11 +574,13 @@ def leader_ideas(desk: Desk, history: History, row: Any, star: float) -> list[Id
     return [finish(history, row, "leading his team", "a rookie leading his team outright in total points, rebounds and assists", people, score, {"pts", "reb", "ast"}, "")]
 
 
-def game_ideas(desk: Desk, history: History, tonight: pd.DataFrame, stars: dict[int, float]) -> list[Idea]:
+def game_ideas(
+    desk: Desk, history: History, tonight: pd.DataFrame, stars: dict[int, float], *, final: bool = True,
+) -> list[Idea]:
     """The single-game finds from the scanner, judged by the same taste."""
     who = {str(row.player_name): row for row in tonight.itertuples()}
     out = []
-    for flag in scan_games(history, tonight):
+    for flag in scan_games(history, tonight, final=final):
         row = who.get(flag.who)
         if flag.kind in RUNS or row is None or flag.earlier > 12:
             continue
@@ -554,7 +589,8 @@ def game_ideas(desk: Desk, history: History, tonight: pd.DataFrame, stars: dict[
         known = desk.fame_name.get(str(flag.last_who), 0) if flag.last_who else 0.9 if row.pts >= 45 or row.triple else 0.7
         old = 1.0 if flag.last_date is None else min(1.0, 0.55 + (date.fromisoformat(flag.game_date) - date.fromisoformat(flag.last_date)).days / 365 / 25)
         extra = max(0, flag.claim.count(",") + flag.claim.count(" and ") - 1)
-        score = (0.35 + 0.65 * star) * COMPANY[min(4, flag.earlier)] * (0.35 + 0.65 * known) * old * 0.88 ** extra
+        # One wild night is a story whoever it was.
+        score = (0.55 + 0.45 * star) * COMPANY[min(4, flag.earlier)] * (0.35 + 0.65 * known) * old * 0.88 ** extra
         score *= 1.12 if "triple-double" in flag.claim else 1.0
         people = [f"{flag.last_who} ({long_date(flag.last_date)})"] if flag.last_who else []
         out.append(Idea(
@@ -604,7 +640,7 @@ def team_ideas(desk: Desk, history: History, day: str) -> list[Idea]:
 
 
 # These can come up again with a different stat.
-BY_STAT = {"tonight", "big games", "all-time list", "start of season", "fastest", "age"}
+BY_STAT = {"tonight", "big games", "all-time list", "streak", "fastest", "age", "birthday"}
 
 
 def days_apart(day: str, before: str) -> int:
@@ -615,12 +651,21 @@ def names_only(company: list[str]) -> frozenset[str]:
     return frozenset(name.split(" (")[0] for name in company)
 
 
-def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list[Idea]:
+def menu(
+    history: History, desk: Desk, day: str, told: dict[tuple, str], only: set[str] | None = None,
+) -> list[Idea]:
+    """The night's stories, best first. ``only`` keeps it to games that just ended."""
     from statigami.counts import age_pair_ideas, count_ideas
     tonight = history.games[(history.dates == day) & history.regular]
     if tonight.empty:
         return []
     stars = desk.watched(day, tonight)
+    everybody = tonight
+    if only is not None:
+        tonight = tonight[tonight["game_id"].astype(str).isin(only)]
+        stars = {player: star for player, star in stars.items() if player in set(tonight["player_id"].astype(int))}
+        if tonight.empty:
+            return []
     found = []
     for row in tonight.itertuples():
         if int(row.player_id) in stars:
@@ -628,21 +673,23 @@ def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list
             for look in (player_ideas, month_ideas, christmas_ideas, leader_ideas, count_ideas):
                 found += look(desk, history, row, star)
     found += game_ideas(desk, history, tonight, stars) + team_ideas(desk, history, day)
-    found += age_pair_ideas(desk, history, tonight)
+    found += age_pair_ideas(desk, history, everybody)
     found.sort(key=lambda idea: -idea.score)
     shown: list[Idea] = []
     for idea in found:
         if idea.score < WORTH or len(shown) >= MENU:
             break
         rolling = idea.kind.startswith("last ")
+        if rolling and idea.score < RUN_WORTH:
+            continue
         angle = "run" if rolling else idea.kind
         key = (idea.who, angle, idea.stats if angle in BY_STAT else ())
-        before, wait = told.get(key), RUN_QUIET_DAYS if rolling else QUIET_DAYS
+        before, wait = told.get(key), {"run": RUN_QUIET_DAYS, "big games": COUNT_QUIET_DAYS}.get(angle, QUIET_DAYS)
         if before and days_apart(day, before) < wait:
             continue
         # The same comparison again a few days later is the same post.
         twin = (idea.who, "company", names_only(idea.company))
-        if rolling and idea.company and twin in told and days_apart(day, told[twin]) < QUIET_DAYS:
+        if rolling and idea.company and twin in told and days_apart(day, told[twin]) < RUN_QUIET_DAYS:
             continue
         mine = [other for other in shown if other.who == idea.who]
         same = any(
@@ -659,22 +706,35 @@ def menu(history: History, desk: Desk, day: str, told: dict[tuple, str]) -> list
 
 def format_ideas(nights: dict[str, list[Idea]]) -> str:
     out: list[str] = []
-    for day, ideas in nights.items():
-        out.append(f"{day}: {'nothing strong enough' if not ideas else f'{len(ideas)} to choose from, best first'}")
-        for place, idea in enumerate(ideas, 1):
-            out.append(f"  {place}. {idea.who}{f' ({idea.team})' if idea.team else ''}, {idea.claim}")
-            out.append(f"      {idea.wording}")
-            if idea.actual:
-                out.append(f"      exact: {idea.actual}")
-            if idea.himself:
-                out.append(f"      note: {idea.himself}")
-            if idea.line:
-                out.append(f"      that night: {idea.line}")
-            if idea.check:
-                out.append(f"      CHECK: {idea.check}")
-            for link in filter(None, (idea.check_url, *idea.links)):
-                out.append(f"      {link}")
+    for title, ideas in nights.items():
+        out.append(f"{title}: {'nothing strong enough' if not ideas else f'{len(ideas)} to choose from, best first'}")
+        out += [line for place, idea in enumerate(ideas, 1) for line in idea_lines(idea, place)]
     return "\n".join(out)
+
+
+def idea_lines(idea: Idea, place: int) -> list[str]:
+    out = [
+        f"  {place}. {idea.who}{f' ({idea.team})' if idea.team else ''}, {idea.claim}",
+        f"      {idea.wording}",
+    ]
+    if idea.actual:
+        out.append(f"      exact: {idea.actual}")
+    if idea.himself:
+        out.append(f"      note: {idea.himself}")
+    if idea.line:
+        out.append(f"      that night: {idea.line}")
+    if idea.check:
+        out.append(f"      CHECK: {idea.check}")
+    return out + [f"      {link}" for link in filter(None, (idea.check_url, *idea.links))]
+
+
+def warm_up(history: History, desk: Desk, day: str) -> dict[tuple, str]:
+    """What the last month would have said, so old stories do not come back."""
+    told: dict[tuple, str] = {}
+    first = str(date.fromisoformat(day) - timedelta(days=COUNT_QUIET_DAYS))
+    for past in (str(past) for past in np.unique(history.dates) if first <= past < day):
+        menu(history, desk, past, told)
+    return told
 
 
 def run(db: Path, *, start: str | None, end: str | None, as_json: bool = False, fetch: Any = None) -> str:
@@ -688,18 +748,15 @@ def run(db: Path, *, start: str | None, end: str | None, as_json: bool = False, 
     # Reads the nights the database is missing, tonight's finished games included. Nothing is saved.
     after = str(date.fromisoformat(end) + timedelta(days=1))
     frame = add_missing(frame, after, fetch or fetch_json, Roster(frame), notes.append)
-    history = History(frame)
+    history = History(frame, stretches=False)
     desk = Desk(history)
     desk.births = read_births(db)
     if not desk.births:
         notes.append("No birthdates found, so there are no age stats. Add a table called players with player_id and birthdate.")
-    told: dict[tuple, str] = {}
-    nights: dict[str, list[Idea]] = {}
-    warm = str(date.fromisoformat(start) - timedelta(days=QUIET_DAYS))
-    for day in (str(day) for day in np.unique(history.dates) if warm <= day <= end):
-        ideas = menu(history, desk, day, told)
-        if day >= start:
-            nights[day] = ideas
+    told = warm_up(history, desk, start)
+    nights = {
+        day: menu(history, desk, day, told) for day in (str(day) for day in np.unique(history.dates) if start <= day <= end)
+    }
     if as_json:
         return json.dumps({day: [asdict(idea) for idea in ideas] for day, ideas in nights.items()}, indent=2, ensure_ascii=False)
     notes.append("Every count is regular season only.")

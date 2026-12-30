@@ -56,10 +56,12 @@ class Feed:
         }
 
 
-def past() -> pd.DataFrame:
+def past(last: str = "2015-01-01") -> pd.DataFrame:
+    """A star having a big season, so his nights get looked at."""
+    days = [f"2014-11-{day:02d}" for day in range(1, 27, 2)] + [last]
     return pd.DataFrame([
         game("2014-01-01", season=2014, player_id=5, player_name="Nikola Bíg Jr.", team_abbreviation="NYK"),
-        game("2015-01-01", player_id=5, player_name="Nikola Bíg Jr.", team_abbreviation="NYK"),
+        *(game(day, player_id=5, player_name="Nikola Bíg Jr.", team_abbreviation="NYK", pts=26, reb=9) for day in days),
     ])
 
 
@@ -80,7 +82,7 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(watcher.finished())
         feed.state = "post"
         picks = watcher.poll()
-        self.assertEqual([item.who for item in picks], ["Nikola Bíg Jr."])  # The name on file, not ESPN's.
+        self.assertEqual({item.who for item in picks}, {"Nikola Bíg Jr."})  # The name on file, not ESPN's.
         self.assertIn("FINAL BOS 100, NYK 110", self.said[-1])
         self.assertTrue(watcher.finished())
         self.assertEqual(watcher.poll(), [])
@@ -95,7 +97,7 @@ class WatchTests(unittest.TestCase):
         self.assertIn("HEADS UP", self.said[-1])
         self.assertEqual(watcher.poll(), [])
         feed.state = "post"
-        self.assertEqual(len(watcher.poll()), 1)
+        self.assertTrue(watcher.poll())
         self.assertIn("FINAL", self.said[-1])
 
     def test_waits_until_the_box_score_adds_up(self) -> None:
@@ -105,20 +107,21 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(watcher.poll(), [])
         self.assertFalse(watcher.finished())
         feed.score = 110
-        self.assertEqual(len(watcher.poll()), 1)
+        self.assertTrue(watcher.poll())
+        self.assertEqual(len(watcher.history.games[watcher.history.games["game_date"] == "2015-01-02"]), 11)
 
     def test_quiet_game_still_gets_a_line(self) -> None:
         feed = Feed(blk=0)
         feed.state = "post"
         self.assertEqual(self.watcher(feed).poll(), [])
-        self.assertIn("nothing worth a post", self.said[-1])
+        self.assertIn("nothing strong enough", self.said[-1])
 
     def test_missing_nights_are_filled_in(self) -> None:
         feed = Feed(day="2015-01-02")
         feed.state = "post"
         watcher = Watcher(past(), "2015-01-04", self.state, fetch=feed, say=self.said.append)
         mine = watcher.history.games[watcher.history.games["player_id"] == 5]
-        self.assertEqual(list(mine["game_date"]), ["2014-01-01", "2015-01-01", "2015-01-02"])
+        self.assertEqual(list(mine["game_date"])[-2:], ["2015-01-01", "2015-01-02"])
         self.assertIn("Added 1 newer games", self.said[0])
         with self.assertRaises(ValueError):
             Watcher(past(), "2015-06-01", self.state, fetch=feed, say=self.said.append)

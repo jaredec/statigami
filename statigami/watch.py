@@ -27,9 +27,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from statigami.scan import (
-    STATS, START_REPEAT_DAYS, TEXT, Flag, History, Memory, format_flags, rank, read_games, scan_games, season_of, tidy,
-)
+from statigami.counts import read_births
+from statigami.ideas import QUIET_DAYS, WORTH, Desk, Idea, days_apart, game_ideas, idea_lines, menu, warm_up
+from statigami.scan import STATS, TEXT, History, read_games, season_of, tidy
 
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 EASTERN = ZoneInfo("America/New_York")
@@ -202,99 +202,135 @@ def add_missing(frame: pd.DataFrame, before: str, fetch: Fetch, roster: Roster, 
     return pd.concat(parts, ignore_index=True) if added else frame
 
 
-def recall(history: History, before: str) -> Memory:
-    """What the scanner would have flagged lately, so old stories do not come back."""
-    memory = Memory()
-    first = str(date.fromisoformat(before) - timedelta(days=START_REPEAT_DAYS))
-    for day in (str(day) for day in np.unique(history.dates) if first <= day < before):
-        memory.remember(rank(memory.fresh(scan_games(history, history.games[history.dates == day])), 5))
-    return memory
+def freeze(key: Any) -> Any:
+    """Turn saved lists back into the keys the menu uses."""
+    who, angle, rest = key
+    return who, angle, frozenset(rest) if angle == "company" else tuple(rest)
+
+
+def thaw(key: tuple) -> list[Any]:
+    who, angle, rest = key
+    return [who, angle, sorted(rest) if angle == "company" else list(rest)]
 
 
 class Watcher:
     def __init__(
-        self, frame: pd.DataFrame, day: str, state: Path, *, top: int = 5, early: bool = True,
+        self, frame: pd.DataFrame, day: str, state: Path, *, births: dict[int, date] | None = None, early: bool = True,
         fetch: Fetch = fetch_json, say: Callable[[str], None] = print,
     ) -> None:
-        self.day, self.path, self.top, self.early, self.fetch, self.say = day, state, top, early, fetch, say
-        self.state: dict[str, Any] = {"done": {}, "early": {}, "told": []}
+        self.day, self.path, self.early, self.fetch, self.say = day, state, early, fetch, say
+        self.births = births or {}
+        self.state: dict[str, Any] = {"done": {}, "early": {}, "stories": []}
         if state.exists():
-            self.state.update(json.loads(state.read_text(encoding="utf-8")))
+            saved = json.loads(state.read_text(encoding="utf-8"))
+            self.state.update({part: saved[part] for part in self.state if part in saved})
         self.roster = Roster(frame)
-        self.history = History(add_missing(frame, day, fetch, self.roster, say))
-        self.memory = recall(self.history, day)
-        for who, family, told, score in self.state["told"]:
-            if told <= day and told >= self.memory.told.get((who, family), ("", 0.0))[0]:
-                self.memory.told[who, family] = (told, score)
+        frame = add_missing(frame, day, fetch, self.roster, say)
+        self.frame = frame[frame["game_date"].astype(str).str.slice(0, 10) < day]
+        self.build()
+        self.told = warm_up(self.history, self.desk, day)
+        for key, told in self.state["stories"]:
+            if told >= self.told.get(freeze(key), ""):
+                self.told[freeze(key)] = told
         self.tries: dict[str, int] = {}
         self.games: list[dict[str, Any]] = []
+        # Games finished before a restart still belong in tonight's numbers.
+        for game in games_on(day, fetch) if self.state["done"] else []:
+            if game["id"] in self.state["done"] and game["final"]:
+                self.add(self.box(game)[0])
+
+    def build(self) -> None:
+        self.history = History(self.frame, stretches=False)
+        self.desk = Desk(self.history)
+        self.desk.births = self.births
+        self.stale = False
+
+    def add(self, lines: pd.DataFrame) -> None:
+        self.frame = pd.concat([self.frame, lines], ignore_index=True)
+        self.stale = True
 
     def save(self) -> None:
         oldest = str(date.fromisoformat(self.day) - timedelta(days=KEEP_DAYS))
         for part in ("done", "early"):
             self.state[part] = {key: day for key, day in self.state[part].items() if day >= oldest}
-        self.state["told"] = [
-            [who, family, day, float(score)] for (who, family), (day, score) in self.memory.told.items()
-        ]
+        self.state["stories"] = [[thaw(key), told] for key, told in self.told.items()]
         spare = self.path.with_suffix(".tmp")
         spare.write_text(json.dumps(self.state, indent=1), encoding="utf-8")
         spare.replace(self.path)
 
-    def lines(self, game: dict[str, Any]) -> tuple[pd.DataFrame, bool]:
-        raw, adds_up = box_lines(self.fetch(f"{ESPN}/summary?event={game['id']}"), game, self.day)
-        return tidy(self.roster.fill(raw)), adds_up
+    def box(self, game: dict[str, Any]) -> tuple[pd.DataFrame, bool]:
+        lines, adds_up = box_lines(self.fetch(f"{ESPN}/summary?event={game['id']}"), game, self.day)
+        return self.roster.fill(lines), adds_up
 
-    def poll(self) -> list[Flag]:
-        """Look once. Scans each game that just ended and returns the flags worth posting."""
+    def poll(self) -> list[Idea]:
+        """Look once. Returns the stories from every game that just ended."""
         self.games = games_on(self.day, self.fetch)
-        picks: list[Flag] = []
+        ended: list[dict[str, Any]] = []
+        found: list[Idea] = []
         for game in self.games:
             if game["id"] in self.state["done"]:
                 continue
             if game["final"]:
-                picks += self.finish(game)
+                if self.ready(game):
+                    ended.append(game)
             elif self.early and game["state"] == "in" and game["period"] >= 4:
-                picks += self.heads_up(game)
-        return picks
+                found += self.heads_up(game)
+        return found + (self.finish(ended) if ended else [])
 
-    def finish(self, game: dict[str, Any]) -> list[Flag]:
-        lines, adds_up = self.lines(game)
+    def ready(self, game: dict[str, Any]) -> bool:
+        """Add a finished game, once its box score matches the score."""
+        lines, adds_up = self.box(game)
         tries = self.tries[game["id"]] = self.tries.get(game["id"], 0) + 1
-        if not adds_up:
-            if tries < TRIES:
-                return []  # The score is final before every line is.
+        if adds_up:
+            self.add(lines)
+            return True
+        if tries >= TRIES:
             self.say(f"SKIPPED {game['score']}: the box score still does not add up. Check this one by hand.")
-            shown: list[Flag] = []
-        else:
-            shown = rank(self.memory.fresh(scan_games(self.history, lines)), self.top)
-            self.memory.remember(shown)
-            self.show(f"FINAL {game['score']}", game, shown)
-        self.state["done"][game["id"]] = self.day
-        self.save()
-        return [item for item in shown if item.pick]
+            self.state["done"][game["id"]] = self.day
+            self.save()
+        return False
 
-    def heads_up(self, game: dict[str, Any]) -> list[Flag]:
+    def finish(self, games: list[dict[str, Any]]) -> list[Idea]:
+        """Work out tonight's stories with these games counted. Each game is only ever done once."""
+        self.build()
+        ideas = menu(self.history, self.desk, self.day, self.told, {f"espn-{game['id']}" for game in games})
+        teams = {code: game["id"] for game in games for code in re.findall(r"[A-Z]{2,3}", game["score"])}
+        for game in games:
+            self.show(f"FINAL {game['score']}", game, [idea for idea in ideas if teams.get(idea.team) == game["id"]])
+            self.state["done"][game["id"]] = self.day
+        shared = [idea for idea in ideas if idea.team not in teams]
+        if shared:
+            self.show("ACROSS TONIGHT'S GAMES", None, shared)
+        self.save()
+        return ideas
+
+    def heads_up(self, game: dict[str, Any]) -> list[Idea]:
         """A line that is already rare, while the game is still going. Said once."""
-        lines, _adds_up = self.lines(game)
+        lines = tidy(self.box(game)[0])
         if lines.empty:
             return []
-        shown = rank(self.memory.fresh(scan_games(self.history, lines, final=False)), self.top)
-        new = [
-            item for item in shown
-            if item.pick and f"{game['id']}|{item.who}|{item.family}" not in self.state["early"]
-        ]
+        if self.stale:
+            self.build()
+        stars = self.desk.watched(self.day, lines)
+        new = []
+        for idea in game_ideas(self.desk, self.history, lines, stars, final=False):
+            key = f"{game['id']}|{idea.who}"
+            told = self.told.get((idea.who, "tonight", idea.stats))
+            if idea.score < WORTH or key in self.state["early"] or (told and days_apart(self.day, told) < QUIET_DAYS):
+                continue
+            self.state["early"][key] = self.day
+            new.append(idea)
         if new:
-            for item in new:
-                self.state["early"][f"{game['id']}|{item.who}|{item.family}"] = self.day
             self.show(f"HEADS UP {game['score']} ({game['clock']}), numbers can still change", game, new)
             self.save()
         return new
 
-    def show(self, title: str, game: dict[str, Any], flags: list[Flag]) -> None:
-        text = format_flags({title: flags})
-        if flags:
-            text += f"\n      tonight's box score: https://www.espn.com/nba/boxscore/_/gameId/{game['id']}"
-        self.say(text)
+    def show(self, title: str, game: dict[str, Any] | None, ideas: list[Idea]) -> None:
+        out = [title if ideas else f"{title}: nothing strong enough"]
+        out += [line for place, idea in enumerate(ideas, 1) for line in idea_lines(idea, place)]
+        if ideas and game:
+            out.append(f"      tonight's box score: https://www.espn.com/nba/boxscore/_/gameId/{game['id']}")
+        self.say("\n".join(out))
 
     def finished(self) -> bool:
         return all(game["over"] and (game["id"] in self.state["done"] or not game["final"]) for game in self.games)
@@ -312,7 +348,7 @@ class Watcher:
 
 
 def watch(
-    db: Path, *, day: str | None = None, every: int = 30, top: int = 5, early: bool = True, once: bool = False,
+    db: Path, *, day: str | None = None, every: int = 30, early: bool = True, once: bool = False,
     stop_at_next: bool = False, state: Path | None = None, fetch: Fetch = fetch_json,
 ) -> int:
     def say(text: str) -> None:
@@ -325,7 +361,10 @@ def watch(
     if replay:
         state.unlink(missing_ok=True)
     say(f"Loading history for the night of {day}...")
-    watcher = Watcher(read_games(db), day, state, top=top, early=early and not replay, fetch=fetch, say=say)
+    births = read_births(db)
+    if not births:
+        say("No birthdates found, so there are no age or birthday stats tonight.")
+    watcher = Watcher(read_games(db), day, state, births=births, early=early and not replay, fetch=fetch, say=say)
     say(f"Ready. History has {len(watcher.history.games):,} player-games through {watcher.history.dates[-1]}.")
     trouble = 0
     while True:

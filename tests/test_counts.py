@@ -61,7 +61,7 @@ class CountTests(unittest.TestCase):
         broken = season(3, "Broken", 2000, 14, pts=18, reb=12) + season(3, "Broken", 2000, 1, start="1999-12-20", pts=8)
         now = season(1, "Now", 2015, 15, pts=18, reb=12)
         found = counted(*rival, *broken, *crowd(2015), *now, day=now[-1]["game_date"])
-        idea = next(idea for idea in found if idea.kind == "start of season")
+        idea = next(idea for idea in found if idea.kind == "streak")
         self.assertEqual(idea.claim, "a double-double in each of his first 15 games of a season")
         self.assertEqual(idea.company, ["Rival (1976-77)"])
 
@@ -75,6 +75,37 @@ class CountTests(unittest.TestCase):
         found = counted(*recent, *crowd(2005), *crowd(2015), *now, day=now[-1]["game_date"])
         self.assertFalse(any(idea.kind == "big games" and "35-point" in idea.claim for idea in found))
 
+    def test_streaks_ride_until_they_mean_something(self) -> None:
+        rival = season(2, "Rival", 2000, 21, pts=30, reb=12) + season(2, "Rival", 2000, 1, start="1999-12-28", pts=8)
+        best = season(3, "Best", 1977, 34, pts=30, reb=12)
+
+        def said(games: int) -> str | None:
+            now = season(1, "Now", 2015, games, pts=22, reb=12)
+            found = counted(*rival, *best, *crowd(2015), *now, day=now[-1]["game_date"])
+            return next((idea.wording for idea in found if idea.kind == "streak" and "double-double" in idea.claim), None)
+
+        self.assertIsNotNone(said(20))
+        self.assertIsNone(said(21))
+        self.assertEqual(said(22), "passed Rival (21 in 1999-00), the longest since Best (1976-77)")
+        self.assertIsNone(said(23))
+        self.assertIsNotNone(said(30))
+
+    def test_a_big_game_on_his_birthday(self) -> None:
+        now = season(1, "Now", 2015, 10, pts=44)
+        day = date.fromisoformat(now[-1]["game_date"])
+        births = {1: date(1988, day.month, day.day)}
+        found = counted(*crowd(2015), *now, day=now[-1]["game_date"], births=births)
+        idea = next(idea for idea in found if idea.kind == "birthday")
+        self.assertIn("on his birthday", idea.claim)
+        self.assertEqual(idea.actual, "turned 26")
+        self.assertFalse(any(i.kind == "birthday" for i in counted(*crowd(2015), *now, day=now[-2]["game_date"], births=births)))
+
+    def test_no_age_claims_without_the_birthdates(self) -> None:
+        unknown = [game(f"20{y:02d}-01-01", season=2000 + y, player_id=50 + y, player_name=f"U{y}", pts=43) for y in range(1, 9)]
+        now = season(1, "Now", 2015, 10, pts=44)
+        found = counted(*unknown, *crowd(2015), *now, day=now[-1]["game_date"], births={1: date(1976, 1, 1)})
+        self.assertFalse(any(idea.kind == "age" for idea in found))
+
     def test_fastest_to_a_round_number(self) -> None:
         slow = season(2, "Slow", 2000, 200, pts=26)
         now = season(1, "Now", 2015, 143, start="2013-01-01", pts=35)
@@ -86,8 +117,9 @@ class CountTests(unittest.TestCase):
         older = game("2003-01-01", season=2003, player_id=2, player_name="Older", pts=43)
         nobody = game("2004-01-01", season=2004, player_id=3, player_name="Unknown", pts=43)
         now = season(1, "Now", 2015, 10, pts=44)
-        births = {1: date(1976, 1, 1), 2: date(1962, 1, 1)}
-        found = counted(older, nobody, *crowd(2015), *now, day=now[-1]["game_date"], births=births)
+        younger = [game(f"2005-01-{d:02d}", season=2005, player_id=30 + d, player_name=f"Y{d}", pts=43) for d in range(1, 9)]
+        births = {1: date(1976, 1, 1), 2: date(1962, 1, 1), **{30 + d: date(1980, 1, 1) for d in range(1, 9)}}
+        found = counted(older, nobody, *younger, *crowd(2015), *now, day=now[-1]["game_date"], births=births)
         idea = next(idea for idea in found if idea.kind == "age")
         self.assertEqual(idea.claim, "a 40-point game at 38")
         self.assertEqual(idea.wording, "only Older (41 years, 0 days) was older")
